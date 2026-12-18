@@ -1,0 +1,535 @@
+//! The commands.
+
+use crate::limits::{Limits, parse_duration};
+use crate::monitor::{Job, Monitor, Settings, State};
+use crate::tui::{self, Look, Pen};
+use crate::util;
+use clap::{Parser, Subcommand};
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(
+    name = "vitals",
+    version,
+    about = "See every program your AI agents started, live: what is moving, what is stuck, what timed out, and what the agent only thinks is still running.",
+    after_help = "With no command, opens the window. Try `vitals demo` to see it with made-up jobs."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+    /// How the window looks.
+    #[arg(long, value_enum, default_value_t = Look::Classic, global = true)]
+    look: Look,
+    /// What the traces are drawn with (t switches in the window).
+    #[arg(long, value_enum, default_value_t = Pen::Line, global = true)]
+    pen: Pen,
+    /// Call a job stuck after this long with no sign of life (it learns
+    /// longer for jobs that rest a lot). Like 10m, 1h.
+    #[arg(long, value_name = "TIME", global = true)]
+    stuck_after: Option<String>,
+    /// Also show the agents' own helpers (code search, tool servers).
+    #[arg(long, global = true)]
+    helpers: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// The window with made-up jobs, to see what it does.
+    Demo,
+    /// Every agent and job, once, as text.
+    List {
+        /// As JSON, for scripts and agents.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Waits until a job ends or goes bad, then says how. For agents: run
+    /// it in the background next to a long job, to be woken when it matters.
+    Wait {
+        /// The job: its key, a Claude task id, a process number, or words
+        /// from its title or command.
+        job: String,
+        /// What to wait for. Any of: done, died, stuck, ghost, over,
+        /// timeouts, errors.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_value = "done,died,stuck,ghost,over,timeouts"
+        )]
+        until: Vec<String>,
+        /// Give up after this long. Like 30m.
+        #[arg(long, value_name = "TIME")]
+        timeout: Option<String>,
+    },
+    /// Gives jobs a time limit. Past it a job is flagged, and with --stop it
+    /// is stopped (only while the window or `vitals wait` runs).
+    Limit {
+        /// A job's key, words from its command, or * for every job. Leave
+        /// out to list the limits.
+        matches: Option<String>,
+        /// How long: 30m, 2h, 1h30m. `off` takes the limit away.
+        time: Option<String>,
+        /// Stop the job when it goes over.
+        #[arg(long)]
+        stop: bool,
+    },
+    /// Stops every program of a job.
+    Stop {
+        job: String,
+        /// Do not ask first.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Draws the window to a file or to the screen, without opening it.
+    Snapshot {
+        /// Use the made-up jobs of the demo.
+        #[arg(long)]
+        demo: bool,
+        #[arg(long, default_value_t = 150)]
+        width: u16,
+        #[arg(long, default_value_t = 48)]
+        height: u16,
+        /// Keys to press first: J down, K up, a line break opens.
+        #[arg(long, default_value = "")]
+        keys: String,
+        /// Write an HTML page here instead of printing text.
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// The moment to draw, in seconds since 1970 (the demo looks the
+        /// same at the same moment).
+        #[arg(long)]
+        at: Option<i64>,
+    },
+    /// A pretend job, for trying vitals out.
+    #[command(hide = true)]
+    FakeJob {
+        #[arg(value_enum)]
+        behaviour: crate::fake::Behaviour,
+        #[arg(long)]
+        log: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+    },
+}
+
+pub fn run() -> i32 {
+    let cli = Cli::parse();
+    let mut settings = Settings::standard();
+    if let Some(text) = &cli.stuck_after {
+        match parse_duration(text) {
+            Some(s) if s > 0 => settings.stuck_after = s,
+            _ => {
+                eprintln!("vitals: --stuck-after wants a time like 10m or 1h, not {text:?}");
+                return 2;
+            }
+        }
+    }
+    settings.show_helpers = cli.helpers;
+    match cli.command {
+        None => window(settings, cli.look, cli.pen, false),
+        Some(Command::Demo) => window(settings, cli.look, cli.pen, true),
+        Some(Command::List { json }) => list(settings, json),
+        Some(Command::Wait {
+            job,
+            until,
+            timeout,
+        }) => wait(settings, &job, &until, timeout.as_deref()),
+        Some(Command::Limit {
+            matches,
+            time,
+            stop,
+        }) => limit(settings, matches, time, stop),
+        Some(Command::Stop { job, yes }) => stop(settings, &job, yes),
+        Some(Command::Snapshot {
+            demo,
+            width,
+            height,
+            keys,
+            html,
+            at,
+        }) => snapshot(
+            settings, cli.look, cli.pen, demo, width, height, &keys, html, at,
+        ),
+        Some(Command::FakeJob {
+            behaviour,
+            log,
+            seconds,
+        }) => crate::fake::run(behaviour, log.as_deref(), seconds),
+    }
+}
+
+fn window(mut settings: Settings, look: Look, pen: Pen, demo: bool) -> i32 {
+    settings.enforce = true;
+    match tui::run(settings, look, pen, demo) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("vitals: {e}");
+            1
+        }
+    }
+}
+
+/// Two looks a second apart: the first finds everything, the second
+/// measures it.
+fn look_twice(settings: Settings) -> Monitor {
+    let mut monitor = Monitor::new(settings);
+    monitor.tick();
+    // Long sessions take a few looks to read the first time.
+    let started = std::time::Instant::now();
+    while !monitor.caught_up() && started.elapsed() < Duration::from_secs(30) {
+        monitor.tick();
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+    monitor.tick();
+    monitor.settle_now();
+    monitor
+}
+
+fn list(settings: Settings, json: bool) -> i32 {
+    let monitor = look_twice(settings);
+    let now = util::now();
+    if json {
+        let jobs: Vec<serde_json::Value> = monitor
+            .jobs
+            .iter()
+            .map(|j| {
+                let five = crate::monitor::recent(j, 300);
+                serde_json::json!({
+                    "key": j.key,
+                    "session": j.session,
+                    "agent": j.agent,
+                    "kind": j.origin.label(),
+                    "title": j.title,
+                    "command": j.command,
+                    "state": j.state.tag(),
+                    "why": j.why,
+                    "started": j.started,
+                    "ended": j.ended,
+                    "exit_code": j.exit_code,
+                    "pids": j.pids,
+                    "last_output": j.last_output,
+                    "last_sign_of_life": j.last_life,
+                    "cpu_percent": j.cpu,
+                    "timeouts_last_5_min": five.timeouts,
+                    "errors_last_5_min": five.errors,
+                    "agent_thinks_it_runs": j.believed_running,
+                    "files": j.outputs.iter().map(|o| o.path.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let sessions: Vec<serde_json::Value> = monitor
+            .sessions
+            .iter()
+            .map(|s| serde_json::json!({"key": s.key, "agent": s.agent, "pid": s.pid, "title": s.title, "busy": s.busy}))
+            .collect();
+        let out = serde_json::json!({"at": now, "agents": sessions, "jobs": jobs});
+        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        return 0;
+    }
+    if monitor.sessions.is_empty() && monitor.jobs.is_empty() {
+        println!("No AI agent is running, and no job one started.");
+        return 0;
+    }
+    let print_job = |j: &Job| {
+        println!(
+            "  {:<8} {:>8}  {}",
+            j.state.tag(),
+            util::dur(now - j.started),
+            j.title
+        );
+        println!("  {:<8} {:>8}  {}", "", "", j.why);
+        println!("  {:<8} {:>8}  {}", "", "", j.key);
+    };
+    for s in &monitor.sessions {
+        let busy = match s.busy {
+            Some(true) => ", working",
+            Some(false) => ", idle",
+            None => "",
+        };
+        println!(
+            "{}  {}  (pid {}{busy})",
+            s.agent,
+            s.title,
+            s.pid.map(|p| p.to_string()).unwrap_or_default()
+        );
+        let jobs: Vec<&Job> = monitor
+            .jobs
+            .iter()
+            .filter(|j| j.session.as_deref() == Some(s.key.as_str()))
+            .collect();
+        if jobs.is_empty() {
+            println!("  no jobs");
+        }
+        for j in jobs {
+            print_job(j);
+        }
+        println!();
+    }
+    let loose: Vec<&Job> = monitor
+        .jobs
+        .iter()
+        .filter(|j| {
+            j.session
+                .as_ref()
+                .is_none_or(|k| !monitor.sessions.iter().any(|s| &s.key == k))
+        })
+        .collect();
+    if !loose.is_empty() {
+        println!("jobs whose agent has gone");
+        for j in loose {
+            print_job(j);
+        }
+    }
+    0
+}
+
+/// The job `text` names: its key, a task id, a process number, or words
+/// from its title or command that fit only one job.
+fn find<'a>(jobs: &'a [Job], text: &str) -> Result<&'a Job, String> {
+    if let Some(j) = jobs.iter().find(|j| j.key == text) {
+        return Ok(j);
+    }
+    if let Some(j) = jobs.iter().find(|j| j.key == format!("task:{text}")) {
+        return Ok(j);
+    }
+    if let Ok(pid) = text.parse::<u32>()
+        && let Some(j) = jobs.iter().find(|j| j.pids.contains(&pid))
+    {
+        return Ok(j);
+    }
+    let lower = text.to_lowercase();
+    let hits: Vec<&Job> = jobs
+        .iter()
+        .filter(|j| {
+            j.title.to_lowercase().contains(&lower) || j.command.to_lowercase().contains(&lower)
+        })
+        .collect();
+    match hits.len() {
+        1 => Ok(hits[0]),
+        0 => Err(format!(
+            "no job matches {text:?}. `vitals list` shows them all."
+        )),
+        n => Err(format!(
+            "{n} jobs match {text:?}: {}. Use a key from `vitals list`.",
+            hits.iter()
+                .map(|j| j.key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+fn state_named(name: &str) -> Option<State> {
+    Some(match name.trim().to_lowercase().as_str() {
+        "done" => State::Done,
+        "died" | "failed" => State::Died,
+        "stuck" | "flatline" => State::Stuck,
+        "ghost" => State::Ghost,
+        "over" => State::Over,
+        "timeouts" | "timeout" => State::Timeouts,
+        "errors" => State::Errors,
+        "quiet" => State::Quiet,
+        "wait" => State::Wait,
+        _ => return None,
+    })
+}
+
+fn wait(mut settings: Settings, text: &str, until: &[String], timeout: Option<&str>) -> i32 {
+    let mut wanted = Vec::new();
+    for name in until {
+        match state_named(name) {
+            Some(s) => wanted.push(s),
+            None => {
+                eprintln!("vitals: --until does not know {name:?}");
+                return 2;
+            }
+        }
+    }
+    let limit = match timeout.map(parse_duration) {
+        Some(None) => {
+            eprintln!("vitals: --timeout wants a time like 30m");
+            return 2;
+        }
+        Some(Some(s)) => Some(Duration::from_secs(s.max(1) as u64)),
+        None => None,
+    };
+    settings.enforce = true;
+    let began = Instant::now();
+    let mut monitor = look_twice(settings);
+    let key = match find(&monitor.jobs, text) {
+        Ok(j) => j.key.clone(),
+        Err(e) => {
+            eprintln!("vitals: {e}");
+            return 3;
+        }
+    };
+    loop {
+        let Some(job) = monitor.jobs.iter().find(|j| j.key == key) else {
+            println!("GONE: {text} is no longer listed.");
+            return 0;
+        };
+        if wanted.contains(&job.state) {
+            println!("{}: {} — {}", job.state.tag(), job.title, job.why);
+            if let Some(last) = job.lines.back() {
+                println!("last line: {}", last.text);
+            }
+            return if job.state == State::Done { 0 } else { 1 };
+        }
+        if limit.is_some_and(|l| began.elapsed() >= l) {
+            println!("still {}: {} — {}", job.state.tag(), job.title, job.why);
+            return 4;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        monitor.tick();
+    }
+}
+
+fn limit(settings: Settings, matches: Option<String>, time: Option<String>, stop: bool) -> i32 {
+    let dir = settings.data_dir.clone();
+    let mut limits = Limits::load(&dir);
+    let Some(matches) = matches else {
+        if limits.rules.is_empty() {
+            println!(
+                "No time limits. Example: vitals limit '*' 4h, or vitals limit fetch_trades 30m --stop"
+            );
+        }
+        for rule in &limits.rules {
+            println!(
+                "{:<40} {:>10}{}",
+                rule.matches,
+                util::dur(rule.seconds),
+                if rule.stop {
+                    "  then stopped"
+                } else {
+                    "  then flagged"
+                }
+            );
+        }
+        return 0;
+    };
+    let Some(time) = time else {
+        eprintln!("vitals: how long? Like: vitals limit {matches} 2h (or off)");
+        return 2;
+    };
+    let seconds = if time == "off" || time == "none" {
+        None
+    } else {
+        match parse_duration(&time) {
+            Some(s) if s > 0 => Some(s),
+            _ => {
+                eprintln!("vitals: {time:?} is not a time like 30m, 2h or 1h30m");
+                return 2;
+            }
+        }
+    };
+    limits.set(&matches, seconds, stop);
+    if let Err(e) = limits.save(&dir) {
+        eprintln!("vitals: could not save the limit: {e}");
+        return 1;
+    }
+    match seconds {
+        None => println!("Limit for {matches} taken away."),
+        Some(s) => println!(
+            "Limit for {matches}: {}, then {}.",
+            util::dur(s),
+            if stop {
+                "stopped (while the window or `vitals wait` runs)"
+            } else {
+                "flagged"
+            }
+        ),
+    }
+    0
+}
+
+fn stop(settings: Settings, text: &str, yes: bool) -> i32 {
+    let mut monitor = look_twice(settings);
+    let (key, title, count) = match find(&monitor.jobs, text) {
+        Ok(j) => (j.key.clone(), j.title.clone(), j.pids.len()),
+        Err(e) => {
+            eprintln!("vitals: {e}");
+            return 3;
+        }
+    };
+    if count == 0 {
+        println!("{title}: nothing runs it, so there is nothing to stop.");
+        return 0;
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            eprintln!("vitals: add --yes to stop without being asked");
+            return 2;
+        }
+        print!(
+            "Stop {title} ({count} program{})? [y/N] ",
+            if count == 1 { "" } else { "s" }
+        );
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        let _ = std::io::stdin().read_line(&mut answer);
+        if !answer.trim().eq_ignore_ascii_case("y") {
+            println!("Left running.");
+            return 0;
+        }
+    }
+    let n = monitor.stop_job(&key);
+    println!(
+        "Stopped {n} of {count} program{}.",
+        if count == 1 { "" } else { "s" }
+    );
+    0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn snapshot(
+    settings: Settings,
+    look: Look,
+    pen: Pen,
+    demo: bool,
+    width: u16,
+    height: u16,
+    keys: &str,
+    html: Option<PathBuf>,
+    at: Option<i64>,
+) -> i32 {
+    let at = at.unwrap_or_else(util::now);
+    let snap = if demo {
+        crate::demo::snapshot(at)
+    } else {
+        look_twice(settings).view(at)
+    };
+    let keys = keys.replace("\\n", "\n");
+    match html {
+        Some(path) => {
+            let page =
+                tui::snapshot_html(look, pen, snap, width, height, &keys, at * 1000 + 250, demo);
+            if let Err(e) = std::fs::write(&path, page) {
+                eprintln!("vitals: could not write {}: {e}", path.display());
+                return 1;
+            }
+            0
+        }
+        None => {
+            print!(
+                "{}",
+                tui::snapshot_text(look, pen, snap, width, height, &keys, at * 1000 + 250, demo)
+            );
+            0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_window_opens_in_the_classic_look() {
+        let cli = Cli::try_parse_from(["vitals"]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cli.look, Look::Classic);
+        let cli =
+            Cli::try_parse_from(["vitals", "--look", "monitor"]).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(cli.look, Look::Monitor);
+    }
+}

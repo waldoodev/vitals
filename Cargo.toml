@@ -1,0 +1,33 @@
+[package]
+name = "vitals"
+version = "0.1.0"
+edition = "2024"
+description = "See every program your AI agents started, live: what is moving, what is stuck, what timed out, and what the agent only thinks is still running."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/waldoodev/Vitals"
+keywords = ["ai-agents", "monitor", "tui", "claude-code", "processes"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+aho-corasick = "1"
+memchr = "2"
+clap = { version = "4", features = ["derive"] }
+ratatui = "0.30"
+unicode-width = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

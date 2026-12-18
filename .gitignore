@@ -1,0 +1,5 @@
+/target
+# Build helpers for this one computer, and the picture kit.
+/.cargo
+/tools
+/launch
