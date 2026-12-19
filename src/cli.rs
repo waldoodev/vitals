@@ -597,7 +597,12 @@ fn hook(mut settings: Settings, agent: &str) -> i32 {
                 None => return 0,
             }
         }
-        if bad.contains(&job.state) {
+        // Claude Code tells the agent itself when a job ends, but late
+        // while the agent is busy (4 minutes, seen here): a ghost is only
+        // news once Claude Code has had plenty of time.
+        let early_ghost =
+            job.state == State::Ghost && job.ghost_since.is_some_and(|t| util::now() - t < 600);
+        if bad.contains(&job.state) && !early_ghost {
             eprintln!("{}", crate::setup::wake_text(&id, job));
             return 2;
         }
