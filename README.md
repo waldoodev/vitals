@@ -70,6 +70,8 @@ cargo install --git https://github.com/waldoodev/vitals
 
 Then type `vitals` in any new terminal.
 
+On Windows that wants Rust's usual setup (the one rustup installs by default, with the Visual Studio build tools). If you use the GNU toolchain instead, you also need MinGW, because one of the Windows crates calls its `dlltool`.
+
 > **This is early.** I build it and test it on Windows. The Linux code is there but I haven't tried it on Linux yet. On macOS it can't see network connections or the files a job writes yet.
 
 ## License
