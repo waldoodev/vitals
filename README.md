@@ -60,9 +60,26 @@ In the window: up/down picks a job, Enter shows its output, `s` stops it (it ask
 
 ## For your AI too
 
-An agent with a long job usually checks on it again and again: sleep, read the output, sleep, read. Every check is a paid turn, and it still misses a job that hangs quietly.
+Claude Code tells the agent when a background job ends. It never tells it when a job hangs, waits for an answer nobody can type, or keeps timing out, because the job hasn't ended. So the agent either checks on it again and again (sleep, read the output, sleep, read: every check is a paid turn), or it waits for a notice that never comes.
 
-`vitals setup` adds a few lines to the instructions Claude Code and Codex read at every start (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`; the rest of the file stays as it was). From then on the agent starts `vitals wait <job>` next to its long job and stops checking. Vitals wakes it once, when the job is done, died, hangs, asks a question or keeps timing out, with a line that says why. `vitals status <job>` gives the same in one line when it wants to look.
+`vitals setup` gives Claude Code a hook for that. After a command goes to the background, Vitals watches it quietly and wakes the agent only if the job goes bad, with a line that says what happened and what to do:
+
+```
+Vitals: your background job b05l0rmib ("Wait for render.py to finish and show its output")
+is STUCK: no output for 3m 07s: it only runs `sleep 5` again and again (24 times in the
+last 2 minutes). A wait loop: what it waits for has not happened, and may never.
+```
+
+A healthy job costs the agent nothing. In my test a fresh agent was left waiting on a wait loop that would never finish; the hook woke it after 2 minutes, it said "The wait loop I started is stuck, so I'm stopping it", stopped it and went on.
+
+Vitals also comes with four [skills](skills), for Claude Code, Codex and any agent that reads Agent Skills:
+
+- **vitals-wait**: after it starts a long job, the agent starts `vitals wait <job>` next to it and stops checking. Vitals wakes it once, when the job is done, died, hangs, asks a question or keeps timing out, with a line that says why.
+- **vitals-check**: `vitals status <job>` gives how a job is doing in one line, instead of the agent reading its whole output. It also checks a job really is DONE before the agent says so.
+- **vitals-fix**: what to do when a job is STUCK, ASKING, TIMEOUT, LEFT, GHOST, CHECK or DIED.
+- **vitals-install**: how to install, update or remove Vitals.
+
+`vitals setup` puts them where Claude Code (`~/.claude/skills`) and Codex (`~/.agents/skills`) look, and the hook into `~/.claude/settings.json` (next to whatever is there; a copy of the file as it was is kept). `vitals setup --undo` takes it all out. A skill costs the agent one line until it's needed.
 
 I tried it with two Claude agents and the same job, one that hangs halfway. The one that checked on it the usual way needed 17 turns and 3m 45s to see it hung and stop it. The one with `vitals wait` needed 4 turns and 2m 26s, and got the reason with it: "STUCK: no output, no processor, no disk for 2m 00s". Every turn sends the whole conversation to the model again, so fewer turns cost less.
 
@@ -74,15 +91,34 @@ The [cases](cases) folder has one small script for each thing that goes wrong: t
 
 ## Install
 
-From source, with Rust installed:
+The easy way: tell your AI agent "install Vitals from github.com/waldoodev/vitals and set it up". It finds the steps below.
+
+Windows (PowerShell):
 
 ```
-cargo install --git https://github.com/waldoodev/vitals
+irm https://raw.githubusercontent.com/waldoodev/vitals/main/install.ps1 | iex
 ```
 
-Then type `vitals` in any new terminal.
+macOS and Linux:
 
-On Windows that wants Rust's usual setup (the one rustup installs by default, with the Visual Studio build tools). If you use the GNU toolchain instead, you also need MinGW, because one of the Windows crates calls its `dlltool`.
+```
+curl -fsSL https://raw.githubusercontent.com/waldoodev/vitals/main/install.sh | sh
+```
+
+They download the program for your computer, check it against the published checksum, and put it on your PATH. Run one again to update. Then:
+
+```
+vitals setup     gives your AI agents the skills
+vitals           opens the window
+```
+
+Only the skills, as a Claude Code plugin:
+
+```
+/plugin install vitals --marketplace waldoodev/vitals
+```
+
+From source, with Rust installed: `cargo install --git https://github.com/waldoodev/vitals --locked`. On Windows that wants Rust's usual setup (the one rustup installs by default, with the Visual Studio build tools). If you use the GNU toolchain instead, you also need MinGW, because one of the Windows crates calls its `dlltool`.
 
 > **This is early.** I build it and test it on Windows. The Linux code is there but I haven't tried it on Linux yet. On macOS it can't see network connections or the files a job writes yet.
 

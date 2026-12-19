@@ -1,0 +1,14 @@
+{
+  "name": "vitals",
+  "description": "Vitals: see every job your AI agents start, live, and get woken when one goes bad.",
+  "owner": { "name": "Waldoo", "url": "https://github.com/waldoodev" },
+  "plugins": [
+    {
+      "name": "vitals",
+      "source": "./",
+      "version": "0.1.0",
+      "author": { "name": "Waldoo" },
+      "description": "Wakes Claude when a background job hangs, asks for input or keeps timing out, and gives it skills to check on jobs and fix them."
+    }
+  ]
+}

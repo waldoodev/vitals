@@ -1,0 +1,30 @@
+# TEMPORARY: writes the result of each ci run to the ci-log branch, so it can
+# be read with git alone. Goes away once the first runs are green.
+name: ci-log
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  log:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Write the result to the ci-log branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+        run: |
+          mkdir out && cd out
+          gh run view "$RUN" --repo "$GITHUB_REPOSITORY" > summary.txt 2>&1 || true
+          gh run view "$RUN" --repo "$GITHUB_REPOSITORY" --log-failed > failed-full.txt 2>&1 || true
+          tail -c 300000 failed-full.txt > failed.txt && rm failed-full.txt
+          git init -q && git checkout -q -b ci-log
+          git add . && git -c user.name=ci -c user.email=ci@localhost commit -qm "ci run $RUN"
+          git push -qf "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" ci-log

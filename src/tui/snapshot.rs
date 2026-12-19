@@ -260,6 +260,15 @@ mod tests {
         assert!(app.popup.is_none());
     }
 
+    /// On the main screen, up and down pick a job, left and right the filter.
+    #[test]
+    fn left_and_right_switch_the_filter() {
+        assert_eq!(app_after("L").filter, super::super::Filter::NeedYou);
+        assert_eq!(app_after("LL").filter, super::super::Filter::Running);
+        assert_eq!(app_after("H").filter, super::super::Filter::Ended);
+        assert_eq!(app_after("HL").filter, super::super::Filter::All);
+    }
+
     /// The stop question: the arrows go to No, and Enter then leaves it.
     #[test]
     fn the_arrows_pick_no_in_the_stop_question() {

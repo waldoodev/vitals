@@ -1000,6 +1000,10 @@ impl Monitor {
                 let mut pids = vec![child];
                 pids.extend(self.procs.descendants(child));
                 placed.extend(pids.iter().copied());
+                // The shell that runs vitals itself is not a job.
+                if pids.contains(&me) {
+                    continue;
+                }
                 let main = self.main_of(&pids);
                 let shown = main
                     .and_then(|m| self.procs.get(m))
@@ -1104,7 +1108,7 @@ impl Monitor {
         // An agent's `vitals wait` beside its job only watches: it is not
         // work, and its exit code says how the job went, not how it did.
         if !self.settings.show_helpers {
-            found.retain(|f| !is_vitals(&f.command));
+            found.retain(|f| !is_vitals(&f.command) && !is_vitals(&f.title));
         }
         found
     }
@@ -2439,7 +2443,7 @@ fn words(cmd: &str) -> Vec<String> {
 }
 
 /// Whitespace squeezed, for comparing commands.
-fn squash(text: &str) -> String {
+pub fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

@@ -84,6 +84,15 @@ enum Filter {
 impl Filter {
     const ALL: [Filter; 4] = [Filter::All, Filter::NeedYou, Filter::Running, Filter::Ended];
 
+    fn prev(self) -> Filter {
+        match self {
+            Filter::All => Filter::Ended,
+            Filter::NeedYou => Filter::All,
+            Filter::Running => Filter::NeedYou,
+            Filter::Ended => Filter::Running,
+        }
+    }
+
     fn next(self) -> Filter {
         match self {
             Filter::All => Filter::NeedYou,
@@ -396,7 +405,7 @@ impl App {
         }
         let count = order.len();
         self.say(format!(
-            "Showing: {} ({count} job{}). f changes it.",
+            "Showing: {} ({count} job{}). Left/right change it.",
             filter.name(),
             if count == 1 { "" } else { "s" }
         ));
@@ -485,6 +494,9 @@ impl App {
             KeyCode::Esc => self.run(Cmd::Back),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            // Up and down pick a job; left and right pick what is shown.
+            KeyCode::Left if !self.bedside => self.set_filter(self.filter.prev()),
+            KeyCode::Right if !self.bedside => self.set_filter(self.filter.next()),
             KeyCode::Home => self.move_selection(-10_000),
             KeyCode::End => self.move_selection(10_000),
             KeyCode::PageUp => {
@@ -867,9 +879,9 @@ const HELP: &str = "WHAT THE STATES MEAN
   DIED / ENDED failed / ended, how is not known
 
 KEYS (the mouse works too: click, click again to open)
-  up/down  pick a job    enter  output    esc  back
-  s  stop it (asks first)   l  give it a time limit
-  d  I know: no more alerts f  All, Need you, ..., Ended
+  up/down  pick a job    left/right  which jobs to show
+  enter  output   esc  back   s  stop it   l  time limit
+  d  I know: no more alerts   f  next filter too
   v  switch look   t  trace pen (monitor)   q  quit";
 
 /// Runs the window until the person quits.

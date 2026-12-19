@@ -1539,7 +1539,7 @@ impl App {
         }
         buttons.push((
             format!("Show: {}", self.filter.name()),
-            "F",
+            "←/→",
             BLUE,
             Cmd::Filter,
         ));

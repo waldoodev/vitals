@@ -1,7 +1,7 @@
 //! The commands.
 
 use crate::limits::{Limits, parse_duration};
-use crate::monitor::{Job, Monitor, Settings, State};
+use crate::monitor::{Job, Monitor, Settings, State, squash};
 use crate::tui::{self, Look, Pen};
 use crate::util;
 use clap::{Parser, Subcommand};
@@ -74,13 +74,13 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Tells the AI agents here (Claude Code, Codex) to let vitals watch
-    /// their long jobs, in the instructions they read at every start.
+    /// Gives the AI agents here (Claude Code, Codex) the Vitals skills, so
+    /// they wait on long jobs with vitals instead of checking on them.
     Setup {
         /// Take it out again.
         #[arg(long)]
         undo: bool,
-        /// Only print what they would be told.
+        /// Only print the skills.
         #[arg(long)]
         print: bool,
     },
@@ -143,6 +143,13 @@ enum Command {
         #[arg(long, default_value_t = 150)]
         step: i64,
     },
+    /// What an agent's hook runs after each command it sends to the
+    /// background: watches the job and wakes the agent only if it goes bad.
+    #[command(hide = true)]
+    Hook {
+        /// The agent: claude-code.
+        agent: String,
+    },
     /// A pretend job, for trying vitals out.
     #[command(hide = true)]
     FakeJob {
@@ -178,6 +185,7 @@ pub fn run() -> i32 {
             timeout,
         }) => wait(settings, &job, &until, timeout.as_deref()),
         Some(Command::Status { job, json }) => status(settings, &job, json),
+        Some(Command::Hook { agent }) => hook(settings, &agent),
         Some(Command::Setup { undo, print }) => setup(undo, print),
         Some(Command::Watch {
             only,
@@ -505,10 +513,100 @@ fn status(settings: Settings, text: &str, json: bool) -> i32 {
     0
 }
 
+/// Claude Code runs this after every Bash or PowerShell call, in the
+/// background (`asyncRewake`). For a command that went to the background it
+/// watches the job, and wakes the agent (exit code 2, the message on stderr)
+/// only when the job goes bad: stuck, asking, timing out, over its limit,
+/// gone, or left behind. A job that ends is told to the agent by Claude Code
+/// itself, so then it says nothing. A healthy job costs the agent nothing.
+fn hook(mut settings: Settings, agent: &str) -> i32 {
+    use std::io::Read;
+    if agent != "claude-code" {
+        return 0;
+    }
+    let mut input = String::new();
+    if std::io::stdin().read_to_string(&mut input).is_err() {
+        return 0;
+    }
+    if let Some(log) = std::env::var_os("VITALS_HOOK_LOG")
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)
+    {
+        let _ = writeln!(file, "{input}");
+    }
+    let Ok(event) = serde_json::from_str::<serde_json::Value>(&input) else {
+        return 0;
+    };
+    let Some(id) = crate::setup::background_task(&event) else {
+        return 0;
+    };
+    settings.enforce = true;
+    let began = Instant::now();
+    let mut monitor = look_twice(settings);
+    // The task is written down a moment after the command returns.
+    let key = loop {
+        match find(&monitor.jobs, &id) {
+            Ok(j) => break j.key.clone(),
+            Err(_) if began.elapsed() < Duration::from_secs(30) => {
+                std::thread::sleep(Duration::from_secs(1));
+                monitor.tick();
+            }
+            Err(_) => return 0,
+        }
+    };
+    let bad = [
+        State::Stuck,
+        State::Asking,
+        State::Timeouts,
+        State::Over,
+        State::Ghost,
+        State::Left,
+    ];
+    let mut key = key;
+    loop {
+        let Some(job) = monitor.jobs.iter().find(|j| j.key == key) else {
+            return 0;
+        };
+        if job.ended.is_some() {
+            // A command like `python job.py &` ends at once and leaves the
+            // job running on its own: follow that one instead.
+            let words = squash(&job.command);
+            let after = job.started - 5;
+            let session = job.session.clone();
+            let on_its_own = monitor.jobs.iter().find(|j| {
+                j.ended.is_none()
+                    && j.origin == crate::monitor::Origin::Detached
+                    && j.session == session
+                    && j.started >= after
+                    && !words.is_empty()
+                    && squash(&j.command) == words
+            });
+            match on_its_own {
+                Some(next) => {
+                    key = next.key.clone();
+                    continue;
+                }
+                None => return 0,
+            }
+        }
+        if bad.contains(&job.state) {
+            eprintln!("{}", crate::setup::wake_text(&id, job));
+            return 2;
+        }
+        // Gentler than the window: one look every two seconds.
+        std::thread::sleep(Duration::from_secs(2));
+        monitor.tick();
+    }
+}
+
 /// Tells the agents about vitals, or takes it back.
 fn setup(undo: bool, print: bool) -> i32 {
     if print {
-        println!("{}", crate::setup::TEXT);
+        for (_, text) in crate::setup::SKILLS {
+            println!("{text}");
+        }
         return 0;
     }
     let Some(home) = crate::claude::home_dir() else {
@@ -517,14 +615,16 @@ fn setup(undo: bool, print: bool) -> i32 {
     };
     let said = crate::setup::apply(&home, undo);
     if said.is_empty() {
-        println!("No AI agent found here (no ~/.claude or ~/.codex folder).");
+        println!("No AI agent found here (no ~/.claude, ~/.codex or ~/.agents folder).");
         return 0;
     }
     for line in said {
         println!("{line}");
     }
     if !undo {
-        println!("New agent sessions read it when they start. `vitals setup --undo` takes it out.");
+        println!(
+            "Claude Code sees new skills at once; restart Codex. `vitals setup --undo` takes them out."
+        );
     }
     0
 }

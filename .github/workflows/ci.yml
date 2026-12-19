@@ -1,0 +1,84 @@
+# Runs on every push and pull request that changes more than the texts: the
+# tests, a download made the way a release makes it, installed with the real
+# installers and tried the way a new user and their AI agent first use it,
+# on Windows, macOS and Linux. The formatter and the linter run once.
+name: ci
+
+on:
+  push:
+    # Branches only: a version tag starts the release workflow.
+    branches: ["**"]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+  pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
+
+# A newer push to the same branch stops the run of the older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, exe: "" }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, exe: "" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Tools for a Linux program that runs everywhere (musl)
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          bash .github/package.sh "${{ matrix.target }}" "target/${{ matrix.target }}/release/vitals${{ matrix.exe }}" dist
+          cd dist
+          if command -v sha256sum > /dev/null; then sha256sum * > SHA256SUMS.txt; else shasum -a 256 * > SHA256SUMS.txt; fi
+      - name: Install (macOS, Linux)
+        if: runner.os != 'Windows'
+        run: VITALS_FROM="$PWD/dist" VITALS_BIN="$PWD/installed" sh install.sh
+      # Windows PowerShell 5, the one every Windows has, and PowerShell 7.
+      - name: Install (Windows PowerShell 5)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:VITALS_FROM = "$PWD\dist"; $env:VITALS_BIN = "$PWD\installed"; $env:VITALS_NO_PATH = "1"
+          ./install.ps1
+      - name: Install again, over the first (PowerShell 7)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:VITALS_FROM = "$PWD\dist"; $env:VITALS_BIN = "$PWD\installed"; $env:VITALS_NO_PATH = "1"
+          ./install.ps1
+      - name: The installed program works
+        shell: bash
+        run: bash .github/smoke.sh "$PWD/installed/vitals${{ matrix.exe }}"
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
