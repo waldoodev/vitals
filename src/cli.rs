@@ -100,6 +100,13 @@ enum Command {
         /// same at the same moment).
         #[arg(long)]
         at: Option<i64>,
+        /// With the demo and --html: this many frames, for an animation.
+        /// They go to FILE-000.html, FILE-001.html and on.
+        #[arg(long, default_value_t = 1)]
+        frames: usize,
+        /// Milliseconds between frames.
+        #[arg(long, default_value_t = 150)]
+        step: i64,
     },
     /// A pretend job, for trying vitals out.
     #[command(hide = true)]
@@ -148,9 +155,19 @@ pub fn run() -> i32 {
             keys,
             html,
             at,
-        }) => snapshot(
-            settings, cli.look, cli.pen, demo, width, height, &keys, html, at,
-        ),
+            frames,
+            step,
+        }) => {
+            if frames > 1 {
+                frames_to(
+                    cli.look, cli.pen, demo, width, height, &keys, html, at, frames, step,
+                )
+            } else {
+                snapshot(
+                    settings, cli.look, cli.pen, demo, width, height, &keys, html, at,
+                )
+            }
+        }
         Some(Command::FakeJob {
             behaviour,
             log,
@@ -499,7 +516,7 @@ fn snapshot(
     } else {
         look_twice(settings).view(at)
     };
-    let keys = keys.replace("\\n", "\n");
+    let keys = keys.replace("\\n", "\n").replace("\\e", "\x1b");
     match html {
         Some(path) => {
             let page =
@@ -518,6 +535,38 @@ fn snapshot(
             0
         }
     }
+}
+
+/// The frames of an animation of the demo, as HTML pages.
+#[allow(clippy::too_many_arguments)]
+fn frames_to(
+    look: Look,
+    pen: Pen,
+    demo: bool,
+    width: u16,
+    height: u16,
+    keys: &str,
+    html: Option<PathBuf>,
+    at: Option<i64>,
+    frames: usize,
+    step: i64,
+) -> i32 {
+    let Some(path) = html.filter(|_| demo) else {
+        eprintln!("vitals: --frames needs --demo and --html");
+        return 2;
+    };
+    let keys = keys.replace("\\n", "\n").replace("\\e", "\x1b");
+    let start = at.unwrap_or_else(util::now) * 1000 + 250;
+    let stem = path.with_extension("");
+    let pages = tui::demo_frames_html(look, pen, width, height, &keys, start, frames, step.max(1));
+    for (n, page) in pages.into_iter().enumerate() {
+        let file = PathBuf::from(format!("{}-{n:03}.html", stem.display()));
+        if let Err(e) = std::fs::write(&file, page) {
+            eprintln!("vitals: could not write {}: {e}", file.display());
+            return 1;
+        }
+    }
+    0
 }
 
 #[cfg(test)]

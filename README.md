@@ -1,8 +1,19 @@
-# Vitals
+<p align="center">
+  <img src="docs/logo.svg" alt="Vitals: every job your AI starts, live" width="451">
+</p>
 
-See every program your AI agents started, live: what is working, what is stuck, what keeps timing out, and what the agent only thinks is still running.
+<p align="center">
+  <b>See what the jobs your AI agents started are really doing.</b><br>
+  Which one is working, which one is stuck, which one keeps timing out, and which one the agent only thinks is still running.
+</p>
 
-![Vitals: the agents and their jobs on the left, each with a bar a second; on top, the jobs that need you; on the right, a job that has been flat for 13 hours](docs/vitals.png)
+<p align="center">
+  <img src="https://img.shields.io/badge/runs%20on-Windows-2f81f7" alt="runs on Windows">
+  <img src="https://img.shields.io/badge/made%20for-Claude%20Code%20%7C%20Codex%20%7C%20Gemini%20CLI%20%7C%20Cursor%20%7C%20Aider%20%7C%20more-8957e5" alt="made for Claude Code, Codex, Gemini CLI, Cursor, Aider and more">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-3fb950" alt="MIT license"></a>
+</p>
+
+![Vitals running: the jobs that need you on top, every job moving on the left, a stuck job, a job that keeps timing out, its output, a ghost, and the stop and time limit questions](docs/demo.gif)
 
 Claude Code and Codex start long jobs in the background, and then you mostly can't see them. You get "running" and "no output yet", and that's it. I had long Python jobs time out again and again and only found out much later. Others have reported the same kind of thing about Claude Code: a background job that stalled for 13 hours with no notice, background tasks with no timeout at all, and a finished subagent shown as "waiting on 2 shells" for 21 hours.
 
@@ -19,7 +30,7 @@ So I wrote Vitals. It finds the AI agents running on your computer and every job
 
 The jobs that need you are listed on top, worst first. Pick a job to see a chart of its last minute, a bar a minute for the last hours, the programs it runs, its network connections, the files it writes, and its output.
 
-![A job that keeps timing out: its chart, with the timeouts in orange](docs/timeouts.png)
+![A job that keeps timing out: its chart moves a bar a second, the timeouts in orange](docs/timeouts.gif)
 
 ## Using it
 

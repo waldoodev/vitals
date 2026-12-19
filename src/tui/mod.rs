@@ -18,7 +18,7 @@ mod theme;
 mod trace;
 mod ward;
 
-pub use snapshot::{snapshot_html, snapshot_text};
+pub use snapshot::{demo_frames_html, snapshot_html, snapshot_text};
 pub use trace::Pen;
 
 use crate::monitor::{Monitor, Settings, State};

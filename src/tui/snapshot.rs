@@ -30,6 +30,12 @@ fn play(
     app.tick = 40;
     let mut terminal =
         Terminal::new(TestBackend::new(width, height)).unwrap_or_else(|never| match never {});
+    press(&mut app, &mut terminal, keys);
+    draw(&mut app, &mut terminal)
+}
+
+/// Presses `keys`, drawing before each one as the window would.
+fn press(app: &mut App, terminal: &mut Terminal<TestBackend>, keys: &str) {
     for c in keys.chars() {
         terminal
             .draw(|frame| app.render(frame))
@@ -43,6 +49,9 @@ fn play(
         };
         app.key(code, KeyModifiers::NONE);
     }
+}
+
+fn draw(app: &mut App, terminal: &mut Terminal<TestBackend>) -> Buffer {
     terminal
         .draw(|frame| app.render(frame))
         .unwrap_or_else(|never| match never {});
@@ -51,6 +60,43 @@ fn play(
         fit(&mut buffer, depth);
     }
     buffer
+}
+
+/// A run of frames of the demo, `step_ms` apart, after pressing `keys`: the
+/// pictures of an animation. The demo's jobs move on each second, and the
+/// window's own movement (the logo, a flashing tag) goes on between.
+#[allow(clippy::too_many_arguments)]
+pub fn demo_frames_html(
+    look: Look,
+    pen: Pen,
+    width: u16,
+    height: u16,
+    keys: &str,
+    start_ms: i64,
+    frames: usize,
+    step_ms: i64,
+) -> Vec<String> {
+    let mut app = App::new(look, true);
+    app.pen = pen;
+    let mut second = start_ms.div_euclid(1000);
+    app.update(crate::demo::snapshot(second));
+    app.now_ms = start_ms;
+    app.tick = (start_ms / 100) as u64;
+    let mut terminal =
+        Terminal::new(TestBackend::new(width, height)).unwrap_or_else(|never| match never {});
+    press(&mut app, &mut terminal, keys);
+    (0..frames)
+        .map(|n| {
+            let now = start_ms + n as i64 * step_ms;
+            if now.div_euclid(1000) != second {
+                second = now.div_euclid(1000);
+                app.update(crate::demo::snapshot(second));
+            }
+            app.now_ms = now;
+            app.tick = (now / 100) as u64;
+            to_html(&draw(&mut app, &mut terminal), look)
+        })
+        .collect()
 }
 
 /// One frame as plain text, a line per row.
@@ -278,6 +324,14 @@ mod tests {
         ] {
             assert!(text.contains(word), "{word} missing:\n{text}");
         }
+    }
+
+    #[test]
+    fn frames_of_the_demo_move() {
+        let pages = demo_frames_html(Look::Classic, Pen::Line, 120, 44, "J", AT * 1000, 8, 150);
+        assert_eq!(pages.len(), 8);
+        assert!(pages[0].contains("Fetch trades for 40k wallets"));
+        assert_ne!(pages[0], pages[7], "a second later the window has moved on");
     }
 
     #[test]
