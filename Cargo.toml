@@ -5,7 +5,7 @@ edition = "2024"
 description = "See every program your AI agents started, live: what is moving, what is stuck, what timed out, and what the agent only thinks is still running."
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/waldoodev/Vitals"
+repository = "https://github.com/waldoodev/vitals"
 keywords = ["ai-agents", "monitor", "tui", "claude-code", "processes"]
 categories = ["command-line-utilities", "development-tools"]
 

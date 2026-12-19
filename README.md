@@ -65,7 +65,7 @@ The [cases](cases) folder has one small script for each thing that goes wrong: t
 From source, with Rust installed:
 
 ```
-cargo install --git https://github.com/waldoodev/Vitals
+cargo install --git https://github.com/waldoodev/vitals
 ```
 
 Then type `vitals` in any new terminal.
