@@ -21,6 +21,7 @@ pub mod follow;
 pub mod limits;
 pub mod monitor;
 pub mod procs;
+pub mod setup;
 pub mod store;
 pub mod sys;
 pub mod tui;

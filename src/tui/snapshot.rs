@@ -45,6 +45,8 @@ fn press(app: &mut App, terminal: &mut Terminal<TestBackend>, keys: &str) {
             '\x1b' => KeyCode::Esc,
             'J' => KeyCode::Down,
             'K' => KeyCode::Up,
+            'H' => KeyCode::Left,
+            'L' => KeyCode::Right,
             other => KeyCode::Char(other),
         };
         app.key(code, KeyModifiers::NONE);
@@ -233,6 +235,47 @@ mod tests {
 
     fn demo() -> Snapshot {
         crate::demo::snapshot(AT)
+    }
+
+    fn app_after(keys: &str) -> App {
+        let mut app = App::new(Look::Classic, true);
+        app.update(demo());
+        app.now_ms = AT * 1000;
+        let mut terminal =
+            Terminal::new(TestBackend::new(120, 40)).unwrap_or_else(|never| match never {});
+        press(&mut app, &mut terminal, keys);
+        app
+    }
+
+    /// The time limit is picked with the arrows and set with Enter.
+    #[test]
+    fn the_arrows_pick_a_time_limit() {
+        let app = app_after("lLLH \n");
+        let Some(super::super::Ask::Limit { seconds, stop, .. }) = app.asks.last() else {
+            panic!("no limit was set: {:?}", app.popup);
+        };
+        // It starts on an hour; two right and one left is two hours.
+        assert_eq!(*seconds, Some(2 * 3600));
+        assert!(*stop, "Space ticks the stop box");
+        assert!(app.popup.is_none());
+    }
+
+    /// The stop question: the arrows go to No, and Enter then leaves it.
+    #[test]
+    fn the_arrows_pick_no_in_the_stop_question() {
+        let app = app_after("sL\n");
+        assert!(app.popup.is_none());
+        assert!(
+            !app.asks
+                .iter()
+                .any(|a| matches!(a, super::super::Ask::Stop(_)))
+        );
+        let app = app_after("s\n");
+        assert!(
+            app.asks
+                .iter()
+                .any(|a| matches!(a, super::super::Ask::Stop(_)))
+        );
     }
 
     #[test]

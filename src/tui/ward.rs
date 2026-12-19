@@ -174,7 +174,7 @@ fn readings(job: &JobView, now: i64, flash: bool) -> Vec<Reading> {
                 color: W::PURPLE,
             }
         }
-        State::Done | State::Died => Reading {
+        State::Done | State::Stopped | State::Ended | State::Died => Reading {
             label: "EXIT CODE",
             value: job
                 .exit_code
@@ -341,7 +341,7 @@ impl App {
             .into_iter()
             .filter(|i| {
                 let s = self.snap.jobs[*i].state;
-                alarming(s) && !matches!(s, State::Died | State::Flawed)
+                self.snap.jobs[*i].needs_you() && !matches!(s, State::Died | State::Flawed)
             })
             .collect();
         list.sort_by_key(|i| std::cmp::Reverse(self.snap.jobs[*i].state.weight()));
@@ -607,7 +607,10 @@ impl App {
                 }
                 Row::Job(i) => {
                     let job = &self.snap.jobs[*i];
-                    if matches!(job.state, State::Done | State::Died) {
+                    if matches!(
+                        job.state,
+                        State::Done | State::Stopped | State::Ended | State::Died
+                    ) {
                         1
                     } else if selected.as_ref() == Some(&job.key) {
                         2 + big + 1
@@ -667,7 +670,10 @@ impl App {
                 Row::Session(si) => self.ward_session(frame, rect, *si),
                 Row::Loose => self.ward_loose(frame, rect),
                 Row::Job(i) => {
-                    if matches!(self.snap.jobs[*i].state, State::Done | State::Died) {
+                    if matches!(
+                        self.snap.jobs[*i].state,
+                        State::Done | State::Stopped | State::Ended | State::Died
+                    ) {
                         self.ward_ended(frame, rect, *i);
                     } else {
                         self.ward_card(frame, rect, *i);

@@ -87,8 +87,13 @@ pub enum State {
     Stuck,
     /// The agent still counts it as running, but nothing runs it.
     Ghost,
-    /// Ended well.
+    /// Ended well, for sure: exit code 0 or "completed", nothing wrong in
+    /// its output.
     Done,
+    /// Stopped on purpose: by the agent, by you, or by its time limit.
+    Stopped,
+    /// Ended, and how is not known.
+    Ended,
     /// Ended badly: an error code, killed, failed.
     Died,
     /// Waits for someone to type an answer, where nobody can.
@@ -115,10 +120,12 @@ impl State {
             State::Stuck => "STUCK",
             State::Ghost => "GHOST",
             State::Done => "DONE",
+            State::Stopped => "STOPPED",
+            State::Ended => "ENDED",
             State::Died => "DIED",
             State::Asking => "ASKING",
             State::Left => "LEFT",
-            State::Flawed => "DONE?",
+            State::Flawed => "CHECK",
             State::Serving => "SERVING",
         }
     }
@@ -134,14 +141,19 @@ impl State {
             State::Wait => 3,
             State::Quiet => 2,
             State::New | State::Live | State::Busy | State::Serving => 1,
-            State::Done => 0,
+            State::Done | State::Stopped | State::Ended => 0,
         }
     }
 
     pub fn ended(self) -> bool {
         matches!(
             self,
-            State::Done | State::Died | State::Ghost | State::Flawed
+            State::Done
+                | State::Stopped
+                | State::Ended
+                | State::Died
+                | State::Ghost
+                | State::Flawed
         )
     }
 
@@ -293,6 +305,8 @@ pub struct Job {
     pub ghost_since: Option<i64>,
     /// A job vitals stopped because it went over its limit.
     pub stopped_by_limit: bool,
+    /// You stopped it, in the window or with `vitals stop`.
+    pub stopped_by_you: bool,
     seen_life: bool,
     /// Ports it listens on: it is a server.
     pub listens: Vec<u16>,
@@ -425,6 +439,11 @@ impl Monitor {
             self.listening = sys::listening(&pids);
             lap("conns");
         }
+        // Stops made in the window and with `vitals stop`, so no stop you
+        // made reads as a failure.
+        if self.ticks % 3 == 1 {
+            self.read_stops();
+        }
         self.measure(now);
         lap("measure");
         self.judge(now);
@@ -547,6 +566,9 @@ impl Monitor {
                 }
                 for (id, task) in &t.tasks {
                     let merged = tasks.entry(id.clone()).or_insert_with(|| task.clone());
+                    // A transcript that first hears of it late (from a notice)
+                    // does not know when it began: the earliest is right.
+                    merged.started = merged.started.min(task.started);
                     if merged.ended.is_none() && task.ended.is_some() {
                         merged.ended = task.ended;
                         merged.end_status = task.end_status.clone();
@@ -627,9 +649,7 @@ impl Monitor {
                     for t in tasks.values() {
                         let fits = match &inner {
                             Some(inner) => squash(inner) == squash(&t.command),
-                            None => {
-                                t.command.contains("vitals") && (t.started - p.start).abs() <= 120
-                            }
+                            None => is_vitals(&t.command) && (t.started - p.start).abs() <= 120,
                         };
                         if t.ended.is_none() && fits {
                             own_tasks.insert(t.id.clone());
@@ -1081,6 +1101,11 @@ impl Monitor {
         }
 
         self.sessions = sessions;
+        // An agent's `vitals wait` beside its job only watches: it is not
+        // work, and its exit code says how the job went, not how it did.
+        if !self.settings.show_helpers {
+            found.retain(|f| !is_vitals(&f.command));
+        }
         found
     }
 
@@ -1130,6 +1155,17 @@ impl Monitor {
                         job.ended = f.ended;
                         job.end_note = f.end_note.clone();
                         job.exit_code = f.exit_code.or(job.exit_code);
+                    } else if f.ended.is_some() {
+                        // Its programs were seen to go first; the agent's
+                        // notice says how it went.
+                        if f.end_note.is_some()
+                            && job.end_note.as_deref().is_none_or(|n| n == "ended")
+                        {
+                            job.end_note = f.end_note.clone();
+                        }
+                        if job.exit_code.is_none() {
+                            job.exit_code = f.exit_code;
+                        }
                     }
                     if f.ended.is_none()
                         && !f.pids.is_empty()
@@ -1194,6 +1230,7 @@ impl Monitor {
                         orphan: f.orphan,
                         ghost_since: f.ghost_since,
                         stopped_by_limit: false,
+                        stopped_by_you: false,
                         seen_life: false,
                         listens: Vec::new(),
                         agent_done: f.agent_done,
@@ -1654,12 +1691,60 @@ impl Monitor {
 
     /// Stops every program of a job. Only when the person asks.
     pub fn stop_job(&mut self, key: &str) -> usize {
-        let Some(job) = self.jobs.iter().find(|j| j.key == key) else {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.key == key) else {
             return 0;
         };
+        job.stopped_by_you = true;
         let mut pids = job.pids.clone();
         pids.reverse();
+        // Written down first: whoever looks next knows it was you.
+        self.note_stop(key);
         pids.into_iter().filter(|pid| sys::stop(*pid)).count()
+    }
+
+    fn stops_file(&self) -> PathBuf {
+        self.settings.data_dir.join("stopped.txt")
+    }
+
+    /// Adds a stop to the file of stops: a line `key<TAB>when`, a week kept.
+    fn note_stop(&self, key: &str) {
+        let now = util::now();
+        let path = self.stops_file();
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut lines: Vec<&str> = old
+            .lines()
+            .filter(|l| {
+                l.split('\t')
+                    .nth(1)
+                    .and_then(|t| t.parse::<i64>().ok())
+                    .is_some_and(|t| now - t < 7 * 86_400)
+            })
+            .collect();
+        let new = format!("{key}\t{now}");
+        lines.push(&new);
+        let _ = std::fs::create_dir_all(&self.settings.data_dir);
+        let _ = std::fs::write(&path, lines.join("\n") + "\n");
+    }
+
+    fn read_stops(&mut self) {
+        let Ok(text) = std::fs::read_to_string(self.stops_file()) else {
+            return;
+        };
+        for line in text.lines() {
+            let mut parts = line.split('\t');
+            let (Some(key), Some(at)) = (
+                parts.next(),
+                parts.next().and_then(|t| t.parse::<i64>().ok()),
+            ) else {
+                continue;
+            };
+            for job in self.jobs.iter_mut().filter(|j| j.key == key) {
+                // A stop before this run began was for an earlier one.
+                if at >= job.started - 5 {
+                    job.stopped_by_you = true;
+                }
+            }
+        }
     }
 
     /// Whether every agent transcript has been read to its end. A long
@@ -1733,34 +1818,48 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
         let note = job.end_note.as_deref().unwrap_or("");
         // A command the agent waits for: the agent sees how it ended itself.
         let foreground = job.origin == Origin::Command;
-        let bad = !foreground && job.exit_code.is_some_and(|c| c != 0)
-            || matches!(note, "failed" | "killed" | "error" | "stopped");
+        // Stopped on purpose, by the agent, by you or by its limit: whatever
+        // exit code that leaves behind, it did not fail.
+        let stopped_by = if job.stopped_by_you {
+            Some("from vitals")
+        } else if job.stopped_by_limit {
+            Some("by its time limit")
+        } else if note == "stopped by the agent" {
+            Some("by the agent")
+        } else if matches!(note, "killed" | "stopped") {
+            Some("in Claude Code")
+        } else {
+            None
+        };
+        let bad = stopped_by.is_none()
+            && (!foreground && job.exit_code.is_some_and(|c| c != 0)
+                || matches!(note, "failed" | "error"));
+        // Sure it went well: exit code 0, or the agent said "completed".
+        let known = job.exit_code.is_some() || note == "completed";
         let how = match (job.exit_code, note) {
             (Some(code), _) => format!("exit code {code}"),
-            (None, "") => "how it ended is not known".to_string(),
+            (None, "") | (None, "ended") => "how it ended is not known".to_string(),
             (None, other) => other.to_string(),
-        };
-        let stopped = if job.stopped_by_limit {
-            ", stopped by its time limit"
-        } else {
-            ""
         };
         // The exit code of a command the agent waited for is the code of the
         // shell Claude Code wraps it in, not the command's: leave it out.
-        let text = if foreground {
-            format!(
+        let mut text = match stopped_by {
+            Some(by) => format!(
+                "stopped {by} at {}, after {}",
+                util::clock(ended),
+                util::dur(ended - job.started)
+            ),
+            None if foreground => format!(
                 "ended at {}, after {}",
                 util::clock(ended),
                 util::dur(ended - job.started)
-            )
-        } else {
-            format!(
-                "ended at {} ({how}{stopped}), after {}",
+            ),
+            None => format!(
+                "ended at {} ({how}), after {}",
                 util::clock(ended),
                 util::dur(ended - job.started)
-            )
+            ),
         };
-        let mut text = text;
         let subagent = matches!(
             job.origin,
             Origin::Task {
@@ -1803,9 +1902,8 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
             }
             return (State::Died, text);
         }
-        // Stopped on purpose, by the agent or by vitals: how it went up to
-        // then is news, not a warning.
-        let stopped_on_purpose = note == "stopped by the agent" || job.stopped_by_limit;
+        // Stopped on purpose: how it went up to then is news, not a warning.
+        let stopped_on_purpose = stopped_by.is_some();
         if !subagent && !foreground {
             let (mut timeouts, mut limits, mut errors) = (0, 0, 0);
             let mut first: Option<&OutLine> = None;
@@ -1831,7 +1929,7 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
                 if !parts.is_empty() {
                     text.push_str(&format!(". Up to then: {}", parts.join(", ")));
                 }
-                return (State::Done, text);
+                return (State::Stopped, text);
             }
             if timeouts + limits + errors > 0 || no_answer || asked.is_some() {
                 let mut parts = Vec::new();
@@ -1863,6 +1961,13 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
                 }
                 return (State::Flawed, why);
             }
+        }
+        if stopped_on_purpose {
+            return (State::Stopped, text);
+        }
+        // Not sure it went well: say so, never "done".
+        if !known && !foreground {
+            return (State::Ended, text);
         }
         return (State::Done, text);
     }
@@ -2493,6 +2598,7 @@ mod tests {
             orphan: false,
             ghost_since: None,
             stopped_by_limit: false,
+            stopped_by_you: false,
             seen_life: false,
             listens: Vec::new(),
             agent_done: None,
@@ -2548,6 +2654,9 @@ mod tests {
         assert!(is_vitals("vitals watch --stuck-after 2m"));
         assert!(is_vitals("cd /c/x && target/release/vitals.exe wait fetch"));
         assert!(is_vitals(r#""C:\Users\me\.local\bin\vitals.exe" list"#));
+        // A project folder called vitals is not vitals.
+        assert!(!is_vitals("python C:/Users/me/vitals/cases/stall.py"));
+        assert!(!is_vitals("cd vitals && cargo test"));
         assert!(!is_vitals("python vitals_report.py"));
         assert!(!is_vitals("grep vitals notes.txt"));
     }
@@ -2753,10 +2862,10 @@ mod tests {
         assert!(why.contains("type an answer"), "{why}");
     }
 
-    /// A job the agent stopped on purpose is not a warning, whatever it
-    /// printed before.
+    /// A job stopped on purpose is STOPPED: not done, and not a failure,
+    /// whatever it printed before or whatever exit code it was left with.
     #[test]
-    fn a_job_stopped_on_purpose_is_plain_done() {
+    fn a_job_stopped_on_purpose_is_stopped() {
         let now = 100_000;
         let mut j = job(now);
         j.ended = Some(now - 10);
@@ -2768,8 +2877,60 @@ mod tests {
             j.lines.push_back(line(text));
         }
         let (state, why) = verdict(&j, now, 600);
-        assert_eq!(state, State::Done, "{why}");
+        assert_eq!(state, State::Stopped, "{why}");
+        assert!(why.starts_with("stopped by the agent"), "{why}");
         assert!(why.ends_with("Up to then: 1 timeout"), "{why}");
+        // Stopped by you: Claude Code then reports a failure, exit code 1.
+        let mut j = job(now);
+        j.ended = Some(now - 10);
+        j.end_note = Some("failed".into());
+        j.exit_code = Some(1);
+        j.stopped_by_you = true;
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Stopped, "{why}");
+        assert!(why.starts_with("stopped from vitals"), "{why}");
+    }
+
+    /// DONE only when it is sure: an end nobody can tell the way of is
+    /// ENDED, and a clean exit 0 is DONE.
+    #[test]
+    fn done_is_only_said_when_sure() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.ended = Some(now - 10);
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Ended, "{why}");
+        assert!(why.contains("how it ended is not known"), "{why}");
+        j.exit_code = Some(0);
+        assert_eq!(verdict(&j, now, 600).0, State::Done);
+        let mut j = job(now);
+        j.ended = Some(now - 10);
+        j.end_note = Some("completed".into());
+        assert_eq!(verdict(&j, now, 600).0, State::Done);
+    }
+
+    /// A stop made with `vitals stop` is written down, and a window that is
+    /// already open reads it.
+    #[test]
+    fn a_stop_by_you_is_known_to_every_vitals() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut settings = Settings::standard();
+        settings.claude_dir = None;
+        settings.data_dir = dir.path().to_path_buf();
+        let mut one = Monitor::new(settings.clone());
+        let now = util::now();
+        let mut j = job(now);
+        j.key = "task:b9".into();
+        j.started = now - 60;
+        one.jobs.push(j);
+        one.stop_job("task:b9");
+        let mut other = Monitor::new(settings);
+        let mut j = job(now);
+        j.key = "task:b9".into();
+        j.started = now - 60;
+        other.jobs.push(j);
+        other.read_stops();
+        assert!(other.jobs[0].stopped_by_you);
     }
 
     /// A yes/no question in the background is answered by nobody, and the

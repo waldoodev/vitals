@@ -24,15 +24,18 @@ So I wrote Vitals. It finds the AI agents running on your computer and every job
 - **STUCK**: no output, no processor, no disk for far longer than the job ever rests. It says so after 10 minutes, or later for jobs that normally go quiet for a while. If the job holds a network connection that sends nothing, it tells you that too: most likely a call with no timeout. A loop that only runs `sleep` and checks again, for ever, is stuck too. A `sleep 300` the agent asked for is not.
 - **ASKING**: it printed a question, like `[y/N]` or `Password:`, and waits for an answer nobody can give in the background.
 - **LEFT**: the subagent that started it has finished, but it still runs and nobody reads it. That's the "waiting on 2 shells" case.
-- **DONE?**: it ended with exit code 0, so it looks fine, but its output had timeouts or errors on the way, or it asked a question nobody answered. The agent reads the last line ("Done!") and reports success. This tells you to check.
+- **CHECK**: it ended with exit code 0, so it looks fine, but its output had timeouts or errors on the way, or it asked a question nobody answered. The agent reads the last line ("Done!") and reports success. This tells you to check.
 - **TIMEOUT** and **ERRORS**: timeouts or errors keep coming in what it prints.
 - **OVER**: it runs longer than the time limit you gave it. Background jobs have none of their own, so you can give them one.
 - **GHOST**: the agent still counts it as running, but nothing runs it anymore.
 - **SERVING**: a server waiting for visitors, like a dev server. Quiet is normal for a server, so it's never called stuck.
 - **LIVE**, **BUSY**, **WAIT**, **QUIET**: it prints; it works without printing; it waits on the network; it has been quiet, not long enough to worry.
-- **DONE** and **DIED**: it ended, and how. When it died, the last error is right there.
+- **DONE**: it finished fine, for sure: exit code 0 or the agent's "completed", and nothing went wrong on the way. Anything less isn't called done.
+- **DIED**: it failed. The last error is right there.
+- **STOPPED**: someone stopped it on purpose: you (from vitals), the agent, or its time limit.
+- **ENDED**: it ended and there's no way to tell how. Rare, but it's not called done when that isn't known.
 
-The jobs that need you are listed on top, worst first. Pick a job to see a chart of its last minute, a bar a minute for the last hours, the programs it runs, its network connections, the files it writes, and its output.
+The jobs that need you are listed on top, worst first. Jobs that ended go to **Ended**, so the list shows what runs and what needs you. A failed one stays until you press `d` ("I know"). Pick a job to see a chart of its last minute, a bar a minute for the last hours, the programs it runs, its network connections, the files it writes, and its output.
 
 ![A job that keeps timing out: its chart moves a bar a second, the timeouts in orange](docs/timeouts.gif)
 
@@ -46,13 +49,22 @@ vitals limit "fetch_trades" 2h --stop
                   stop that job when it runs past 2 hours
                   (while the window or `vitals wait` runs)
 vitals wait <job> waits until a job ends or goes bad, then says how
+vitals status <job>
+                  how a job is doing, in one line (--json too)
 vitals watch      prints a line each time a job changes, as it happens
 vitals stop <job> stops a job and every program it runs (asks first)
+vitals setup      tells your AI agents to use vitals (--undo takes it out)
 ```
 
-`vitals wait` is also for the agents themselves: run in the background next to a long job, it wakes the agent when the job ends, hangs or keeps timing out, instead of the agent waiting on it for hours.
+In the window: up/down picks a job, Enter shows its output, `s` stops it (it asks first), `l` gives it a time limit (arrows pick, Enter sets it), `f` switches between All, Need you, Running and Ended, `?` explains every state. The mouse works too.
 
-In the window: up/down picks a job, Enter shows its output, `s` stops it (it asks first), `l` gives it a time limit, `f` shows only the jobs that need you, `?` explains every state. The mouse works too.
+## For your AI too
+
+An agent with a long job usually checks on it again and again: sleep, read the output, sleep, read. Every check is a paid turn, and it still misses a job that hangs quietly.
+
+`vitals setup` adds a few lines to the instructions Claude Code and Codex read at every start (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`; the rest of the file stays as it was). From then on the agent starts `vitals wait <job>` next to its long job and stops checking. Vitals wakes it once, when the job is done, died, hangs, asks a question or keeps timing out, with a line that says why. `vitals status <job>` gives the same in one line when it wants to look.
+
+I tried it with two Claude agents and the same job, one that hangs halfway. The one that checked on it the usual way needed 17 turns and 3m 45s to see it hung and stop it. The one with `vitals wait` needed 4 turns and 2m 26s, and got the reason with it: "STUCK: no output, no processor, no disk for 2m 00s". Every turn sends the whole conversation to the model again, so fewer turns cost less.
 
 Vitals only watches. It never stops anything unless you ask it to.
 

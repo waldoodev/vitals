@@ -375,7 +375,9 @@ impl Transcript {
             }
             let id = item["id"].as_str().unwrap_or("").to_string();
             let input = &item["input"];
-            let background = input["run_in_background"].as_bool().unwrap_or(false);
+            // Written as true or as "true".
+            let flag = &input["run_in_background"];
+            let background = flag.as_bool().unwrap_or(false) || flag.as_str() == Some("true");
             match item["name"].as_str() {
                 Some("Bash" | "PowerShell") => {
                     let Some(command) = input["command"].as_str() else {
@@ -456,7 +458,9 @@ impl Transcript {
             let Some(call) = self.agent_calls.get(&tool_use_id).cloned() else {
                 return;
             };
-            if !call.background {
+            let launched = result["isAsync"].as_bool() == Some(true)
+                || result["status"].as_str() == Some("async_launched");
+            if !call.background && !launched {
                 return;
             }
             let output = self
@@ -593,8 +597,13 @@ impl Transcript {
             }
             if task.ended.is_none() {
                 task.ended = Some(at);
+                // With no status, the summary's own word says how.
+                let from_summary = ["completed", "failed", "killed", "stopped"]
+                    .into_iter()
+                    .find(|w| lower.contains(w))
+                    .unwrap_or("ended");
                 task.end_status = Some(if status.is_empty() {
-                    "ended".into()
+                    from_summary.into()
                 } else {
                     status
                 });
@@ -826,6 +835,23 @@ mod tests {
         assert!(task.ended.is_none());
         assert!(task.believed_running_at.is_some());
         assert_eq!(t.commands.len(), 1);
+    }
+
+    /// Seen on 2026-12-19: `run_in_background` written as "true", a string.
+    /// The subagent is still known from the start.
+    #[test]
+    fn a_subagent_started_with_a_string_flag_is_known_from_the_start() {
+        let t = transcript(&[
+            r#"{"type":"assistant","timestamp":"2026-12-19T05:33:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_9","name":"Agent","input":{"description":"Money test","prompt":"x","run_in_background":"true"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-12-19T05:33:07.654Z","message":{"content":[{"tool_use_id":"toolu_9","type":"tool_result","content":[{"type":"text","text":"Async agent launched successfully."}]}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a7581374f85f3709c","description":"Money test"}}"#,
+        ]);
+        let task = &t.tasks["a7581374f85f3709c"];
+        assert_eq!(task.kind, TaskKind::Agent);
+        assert_eq!(task.title, "Money test");
+        assert_eq!(
+            task.started,
+            util::parse_time("2026-12-19T05:33:00.000Z").unwrap()
+        );
     }
 
     #[test]

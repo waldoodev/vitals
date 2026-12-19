@@ -775,6 +775,7 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         shells_left: 0,
         prompt: None,
         looping: None,
+        dismissed: false,
         tree,
     }
 }

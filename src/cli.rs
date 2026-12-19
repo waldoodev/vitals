@@ -52,17 +52,37 @@ enum Command {
         /// from its title or command.
         job: String,
         /// What to wait for. Any of: done, died, stuck, ghost, over,
-        /// timeouts, errors, asking, left. "done" also wakes for "done?",
-        /// a job that ended well but had trouble on the way.
+        /// timeouts, errors, asking, left. "done" means any end: done,
+        /// check, stopped or ended.
         #[arg(
             long,
             value_delimiter = ',',
             default_value = "done,died,stuck,ghost,over,timeouts,asking,left"
         )]
         until: Vec<String>,
-        /// Give up after this long. Like 30m.
+        /// Give up after this long, and say how it is doing. Like 30m.
         #[arg(long, value_name = "TIME")]
         timeout: Option<String>,
+    },
+    /// How a job is doing, in one line. For agents: far cheaper than
+    /// reading its output.
+    Status {
+        /// The job: its key, a Claude task id, a process number, or words
+        /// from its title or command.
+        job: String,
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tells the AI agents here (Claude Code, Codex) to let vitals watch
+    /// their long jobs, in the instructions they read at every start.
+    Setup {
+        /// Take it out again.
+        #[arg(long)]
+        undo: bool,
+        /// Only print what they would be told.
+        #[arg(long)]
+        print: bool,
     },
     /// Prints a line each time a job changes state, as it happens. Leave
     /// it open in a terminal, or let an agent read it.
@@ -105,7 +125,7 @@ enum Command {
         width: u16,
         #[arg(long, default_value_t = 48)]
         height: u16,
-        /// Keys to press first: J down, K up, a line break opens.
+        /// Keys to press first: J down, K up, H left, L right, a line break is Enter.
         #[arg(long, default_value = "")]
         keys: String,
         /// Write an HTML page here instead of printing text.
@@ -157,6 +177,8 @@ pub fn run() -> i32 {
             until,
             timeout,
         }) => wait(settings, &job, &until, timeout.as_deref()),
+        Some(Command::Status { job, json }) => status(settings, &job, json),
+        Some(Command::Setup { undo, print }) => setup(undo, print),
         Some(Command::Watch {
             only,
             duration,
@@ -350,7 +372,7 @@ fn find<'a>(jobs: &'a [Job], text: &str) -> Result<&'a Job, String> {
     match hits.len() {
         1 => Ok(hits[0]),
         0 => Err(format!(
-            "no job matches {text:?}. `vitals list` shows them all."
+            "no job matches {text:?}. `vitals list` shows them all (ended jobs stay listed for 30 minutes)."
         )),
         n => Err(format!(
             "{n} jobs match {text:?}: {}. Use a key from `vitals list`.",
@@ -375,7 +397,9 @@ fn state_named(name: &str) -> Option<State> {
         "wait" => State::Wait,
         "asking" | "asks" => State::Asking,
         "left" => State::Left,
-        "done?" | "flawed" => State::Flawed,
+        "check" | "done?" | "flawed" => State::Flawed,
+        "stopped" => State::Stopped,
+        "ended" => State::Ended,
         "serving" | "server" => State::Serving,
         _ => return None,
     })
@@ -393,8 +417,13 @@ fn wait(mut settings: Settings, text: &str, until: &[String], timeout: Option<&s
         }
     }
     // A job that says it is done, but had trouble on the way, has ended too.
-    if wanted.contains(&State::Done) && !wanted.contains(&State::Flawed) {
-        wanted.push(State::Flawed);
+    // Waiting for "done" means waiting for the end, however it comes.
+    if wanted.contains(&State::Done) {
+        for s in [State::Flawed, State::Stopped, State::Ended] {
+            if !wanted.contains(&s) {
+                wanted.push(s);
+            }
+        }
     }
     let limit = match timeout.map(parse_duration) {
         Some(None) => {
@@ -407,11 +436,19 @@ fn wait(mut settings: Settings, text: &str, until: &[String], timeout: Option<&s
     settings.enforce = true;
     let began = Instant::now();
     let mut monitor = look_twice(settings);
-    let key = match find(&monitor.jobs, text) {
-        Ok(j) => j.key.clone(),
-        Err(e) => {
-            eprintln!("vitals: {e}");
-            return 3;
+    // An agent often asks right after starting the job: give it a moment to
+    // show up.
+    let key = loop {
+        match find(&monitor.jobs, text) {
+            Ok(j) => break j.key.clone(),
+            Err(e) if began.elapsed() >= Duration::from_secs(20) || e.contains("jobs match") => {
+                eprintln!("vitals: {e}");
+                return 3;
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_secs(1));
+                monitor.tick();
+            }
         }
     };
     loop {
@@ -433,6 +470,63 @@ fn wait(mut settings: Settings, text: &str, until: &[String], timeout: Option<&s
         std::thread::sleep(Duration::from_secs(1));
         monitor.tick();
     }
+}
+
+/// How a job is doing, in one line (and its last line of output).
+fn status(settings: Settings, text: &str, json: bool) -> i32 {
+    let monitor = look_twice(settings);
+    let job = match find(&monitor.jobs, text) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("vitals: {e}");
+            return 3;
+        }
+    };
+    let last = job.lines.back().map(|l| l.text.trim().to_string());
+    if json {
+        let line = serde_json::json!({
+            "key": job.key,
+            "title": job.title,
+            "state": job.state.tag(),
+            "why": job.why,
+            "running_for": job.ended.unwrap_or_else(util::now) - job.started,
+            "lines": job.totals.lines,
+            "timeouts": job.totals.timeouts,
+            "errors": job.totals.errors,
+            "last_line": last,
+        });
+        println!("{line}");
+    } else {
+        println!("{}: {} — {}", job.state.tag(), job.title, job.why);
+        if let Some(last) = last {
+            println!("last line: {}", util::fit(&last, 200));
+        }
+    }
+    0
+}
+
+/// Tells the agents about vitals, or takes it back.
+fn setup(undo: bool, print: bool) -> i32 {
+    if print {
+        println!("{}", crate::setup::TEXT);
+        return 0;
+    }
+    let Some(home) = crate::claude::home_dir() else {
+        eprintln!("vitals: cannot find your home folder");
+        return 1;
+    };
+    let said = crate::setup::apply(&home, undo);
+    if said.is_empty() {
+        println!("No AI agent found here (no ~/.claude or ~/.codex folder).");
+        return 0;
+    }
+    for line in said {
+        println!("{line}");
+    }
+    if !undo {
+        println!("New agent sessions read it when they start. `vitals setup --undo` takes it out.");
+    }
+    0
 }
 
 /// A line each time a job changes state.

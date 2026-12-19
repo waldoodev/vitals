@@ -78,7 +78,23 @@ fn reading(job: &JobView, now: i64) -> (String, Color) {
             Some(code) => (format!("failed, exit code {code}"), RED),
             None => ("failed".into(), RED),
         },
-        State::Done => (format!("done after {}", util::dur(job.runtime(now))), DIM),
+        State::Done => (
+            format!("finished fine, {}", util::dur(job.runtime(now))),
+            GREEN,
+        ),
+        State::Stopped => {
+            let by = [
+                "from vitals",
+                "by the agent",
+                "by its time limit",
+                "in Claude Code",
+            ]
+            .into_iter()
+            .find(|by| job.why.contains(by))
+            .unwrap_or("on purpose");
+            (format!("stopped {by}"), DIM)
+        }
+        State::Ended => ("ended, how is not known".into(), DIM),
         State::Live => (format!("{} lines/min", job.recent(60).lines), GREEN),
         State::Busy => (format!("working, cpu {:.0}%", job.cpu), CYAN),
         State::Wait => (
@@ -111,9 +127,9 @@ fn reading(job: &JobView, now: i64) -> (String, Color) {
                 _ => (t, e),
             });
             let text = match (timeouts, errors) {
-                (0, 0) => "says done, check it".to_string(),
-                (n, 0) => format!("says done, {n} timeouts"),
-                (0, n) => format!("says done, {n} errors"),
+                (0, 0) => "says done: check it".to_string(),
+                (n, 0) => format!("says done, {n} timeout{}", if n == 1 { "" } else { "s" }),
+                (0, n) => format!("says done, {n} error{}", if n == 1 { "" } else { "s" }),
                 (a, b) => format!("says done, {a} timeouts {b} err"),
             };
             (text, ORANGE)
@@ -366,7 +382,9 @@ fn chart(buf: &mut Buffer, x: u16, y: u16, width: u16, rows: u16, job: &JobView,
         )),
         State::Ghost => Some((" NO PROGRAM RUNS IT ".to_string(), PURPLE)),
         State::Died => Some((format!(" FAILED AT {} ", util::clock(end)), RED)),
-        State::Done => Some((format!(" ENDED AT {} ", util::clock(end)), DIM)),
+        State::Done => Some((format!(" FINISHED FINE AT {} ", util::clock(end)), GREEN)),
+        State::Stopped => Some((format!(" STOPPED AT {} ", util::clock(end)), DIM)),
+        State::Ended => Some((format!(" ENDED AT {} ", util::clock(end)), DIM)),
         _ => None,
     };
     if let Some((text, color)) = overlay {
@@ -554,7 +572,7 @@ impl App {
     /// Jobs that need a look, the worst first.
     fn alarms(&self) -> Vec<usize> {
         let mut alarms: Vec<usize> = (0..self.snap.jobs.len())
-            .filter(|i| alarming(self.snap.jobs[*i].state))
+            .filter(|i| self.snap.jobs[*i].needs_you())
             .collect();
         alarms.sort_by_key(|i| std::cmp::Reverse(self.snap.jobs[*i].state.weight()));
         alarms
@@ -985,7 +1003,10 @@ impl App {
         } else {
             PANEL
         };
-        let ended = matches!(job.state, State::Done | State::Died);
+        let ended = matches!(
+            job.state,
+            State::Done | State::Stopped | State::Ended | State::Died
+        );
         let buf = frame.buffer_mut();
         fill(buf, rect, bg);
         let right = rect.right().saturating_sub(1);

@@ -93,10 +93,28 @@ pub struct JobView {
     pub prompt: Option<String>,
     /// The command it only runs again and again.
     pub looping: Option<crate::monitor::Loop>,
+    /// You said "I know": it needs you no longer.
+    pub dismissed: bool,
     pub tree: Vec<ProcRow>,
 }
 
 impl JobView {
+    /// Needs a look from you: it went wrong, and you have not said "I know".
+    pub fn needs_you(&self) -> bool {
+        self.state.alarming() && !self.dismissed
+    }
+
+    /// It has ended. A command the agent waited for is its own business
+    /// once it ends: the agent saw how it went.
+    pub fn finished(&self) -> bool {
+        self.ended.is_some()
+    }
+
+    /// An ended command the agent waited for: nothing to show.
+    pub fn spent(&self) -> bool {
+        self.ended.is_some() && self.origin == crate::monitor::Origin::Command
+    }
+
     /// Lines in the last `secs` seconds.
     pub fn recent(&self, secs: i64) -> Minute {
         let now = self.seconds.last().map(|s| s.at).unwrap_or(0);
@@ -212,6 +230,7 @@ impl Monitor {
                     longest_gap: job.longest_gap,
                     stuck_after: monitor::stuck_after(job, self.settings.stuck_after),
                     state: job.state,
+                    dismissed: self.dismissed.contains(&job.key),
                     why: job.why.clone(),
                     cpu: job.cpu,
                     memory: job.memory,

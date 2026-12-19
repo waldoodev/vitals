@@ -103,11 +103,15 @@ impl Filter {
     }
 
     fn keeps(self, job: &JobView) -> bool {
+        if job.spent() {
+            return false;
+        }
         match self {
-            Filter::All => true,
-            Filter::NeedYou => theme::alarming(job.state),
+            // What runs, and what still needs you. What ended is in Ended.
+            Filter::All => !job.finished() || job.needs_you(),
+            Filter::NeedYou => job.needs_you(),
             Filter::Running => job.ended.is_none() && job.state != State::Ghost,
-            Filter::Ended => matches!(job.state, State::Done | State::Died),
+            Filter::Ended => job.finished(),
         }
     }
 }
@@ -164,6 +168,10 @@ pub struct App {
     /// What the traces are drawn with.
     pen: Pen,
     filter: Filter,
+    /// The choice the arrow keys are on in a popup.
+    pick: usize,
+    /// The button drawn as picked.
+    focus: Option<Cmd>,
 }
 
 impl App {
@@ -171,6 +179,8 @@ impl App {
         App {
             pen: Pen::Line,
             filter: Filter::All,
+            pick: 0,
+            focus: None,
             look,
             snap: Snapshot::default(),
             tick: 0,
@@ -217,10 +227,7 @@ impl App {
 
     fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        let shown = |j: &JobView| {
-            !(self.hide_ended && matches!(j.state, State::Done | State::Died))
-                && self.filter.keeps(j)
-        };
+        let shown = |j: &JobView| !(self.hide_ended && j.finished()) && self.filter.keeps(j);
         for (si, session) in self.snap.sessions.iter().enumerate() {
             let jobs: Vec<usize> = (0..self.snap.jobs.len())
                 .filter(|ji| {
@@ -325,7 +332,9 @@ impl App {
                     self.say(text);
                     return;
                 }
-                self.popup = Some(Popup::Stop(job.key.clone()));
+                let key = job.key.clone();
+                self.pick = 0;
+                self.popup = Some(Popup::Stop(key));
             }
             Cmd::StopYes => {
                 if let Some(Popup::Stop(key)) = self.popup.take() {
@@ -336,7 +345,13 @@ impl App {
             Cmd::Limit => {
                 let Some(job) = self.job() else { return };
                 let (stop, key) = (job.limit.as_ref().is_some_and(|l| l.stop), job.key.clone());
+                let current = job.limit.as_ref().map(|l| l.seconds);
                 self.limit_stop = stop;
+                // Start on its limit, or on an hour.
+                self.pick = crate::limits::STEPS
+                    .iter()
+                    .position(|s| current.is_some() && *s == current)
+                    .unwrap_or(3);
                 self.popup = Some(Popup::Limit(key));
             }
             Cmd::LimitStop => self.limit_stop = !self.limit_stop,
@@ -419,11 +434,40 @@ impl App {
             match (popup, code) {
                 (_, KeyCode::Esc) => self.popup = None,
                 (Popup::Help, _) => self.popup = None,
-                (Popup::Stop(_), KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter) => {
-                    self.run(Cmd::StopYes)
+                // Yes or No: the arrows pick, Enter does it.
+                (
+                    Popup::Stop(_),
+                    KeyCode::Left
+                    | KeyCode::Right
+                    | KeyCode::Up
+                    | KeyCode::Down
+                    | KeyCode::Tab
+                    | KeyCode::BackTab,
+                ) => self.pick = 1 - self.pick.min(1),
+                (Popup::Stop(_), KeyCode::Enter) => {
+                    if self.pick == 0 {
+                        self.run(Cmd::StopYes)
+                    } else {
+                        self.popup = None
+                    }
                 }
+                (Popup::Stop(_), KeyCode::Char('y') | KeyCode::Char('Y')) => self.run(Cmd::StopYes),
                 (Popup::Stop(_), _) => self.popup = None,
-                (Popup::Limit(_), KeyCode::Char('s') | KeyCode::Char('S')) => {
+                // The limits: the arrows pick, Enter sets it.
+                (Popup::Limit(_), KeyCode::Left | KeyCode::Up | KeyCode::BackTab) => {
+                    self.pick = self.pick.saturating_sub(1)
+                }
+                (Popup::Limit(_), KeyCode::Right | KeyCode::Down | KeyCode::Tab) => {
+                    self.pick = (self.pick + 1).min(crate::limits::STEPS.len() - 1)
+                }
+                (Popup::Limit(_), KeyCode::Home) => self.pick = 0,
+                (Popup::Limit(_), KeyCode::End) => self.pick = crate::limits::STEPS.len() - 1,
+                (Popup::Limit(_), KeyCode::Enter) => {
+                    if let Some(step) = crate::limits::STEPS.get(self.pick) {
+                        self.pick_limit(*step);
+                    }
+                }
+                (Popup::Limit(_), KeyCode::Char(' ') | KeyCode::Char('s') | KeyCode::Char('S')) => {
                     self.run(Cmd::LimitStop)
                 }
                 (Popup::Limit(_), KeyCode::Char(c)) if c.is_ascii_digit() => {
@@ -557,7 +601,8 @@ impl App {
         if rect.width == 0 {
             return width;
         }
-        let (fg, bg) = match (self.look, self.hovered(rect)) {
+        let lit = self.hovered(rect) || self.focus == Some(cmd);
+        let (fg, bg) = match (self.look, lit) {
             (Look::Classic, false) => (color, theme::BUTTON),
             (Look::Monitor, false) => (color, theme::ward::BAY),
             (_, true) => (theme::BG, color),
@@ -672,7 +717,7 @@ impl App {
         let extra = match popup {
             Popup::Help => 0,
             Popup::Stop(_) => 1,
-            Popup::Limit(_) => 4,
+            Popup::Limit(_) => 5,
         };
         let height = (lines.len() as u16 + 2 + extra).min(area.height.saturating_sub(2));
         let rect = Rect {
@@ -715,8 +760,14 @@ impl App {
                 } else {
                     theme::RED
                 };
+                self.focus = Some(if self.pick == 0 {
+                    Cmd::StopYes
+                } else {
+                    Cmd::Close
+                });
                 x += self.button(frame, x, base_y, "Yes, stop it", "Y", red, Cmd::StopYes) + 2;
                 self.button(frame, x, base_y, "No", "Esc", dim, Cmd::Close);
+                self.focus = None;
             }
             Popup::Limit(key) => {
                 let current = self
@@ -733,7 +784,9 @@ impl App {
                         None => format!("{i} none"),
                         Some(s) => format!("{i} {}", util::short_dur(*s)),
                     };
-                    let text = format!("[ {label} ]");
+                    // Its limit now is marked with a star.
+                    let now = current == *step || (current.is_none() && step.is_none());
+                    let text = format!("[ {label}{} ]", if now { " *" } else { "" });
                     let w = text.chars().count() as u16;
                     if x + w > rect.right() - 2 {
                         x = rect.x + 2;
@@ -745,8 +798,7 @@ impl App {
                         width: w,
                         height: 1,
                     };
-                    let chosen = current == *step || (current.is_none() && step.is_none());
-                    let (fg, bg2) = if self.hovered(r) || chosen {
+                    let (fg, bg2) = if self.hovered(r) || i == self.pick {
                         (theme::BG, accent)
                     } else {
                         (text_color(self.look), bg)
@@ -774,11 +826,18 @@ impl App {
                 frame.buffer_mut().set_stringn(
                     r.x,
                     r.y,
-                    format!("{mark} stop it when it goes over (s)"),
+                    format!("{mark} stop it when it goes over (Space)"),
                     40,
                     style,
                 );
                 self.zones.push((r, Hit::Cmd(Cmd::LimitStop)));
+                frame.buffer_mut().set_stringn(
+                    rect.x + 2,
+                    y + 3,
+                    "Arrows pick, Enter sets it, Esc leaves it as it is.",
+                    (rect.width as usize).saturating_sub(4),
+                    Style::new().fg(dim).bg(bg),
+                );
             }
             Popup::Help => {}
         }
@@ -802,16 +861,16 @@ const HELP: &str = "WHAT THE STATES MEAN
   ASKING       waits at a question nobody can answer
   LEFT         its subagent is done, it still runs
   GHOST        agent thinks it runs, nothing runs it
-  DONE?        says done, but had trouble: check it
-  DONE / DIED  it ended, and how
+  CHECK        says done, but had trouble: check it
+  DONE         finished fine, for sure
+  STOPPED      on purpose: from vitals, the agent, a limit
+  DIED / ENDED failed / ended, how is not known
 
-KEYS
+KEYS (the mouse works too: click, click again to open)
   up/down  pick a job    enter  output    esc  back
   s  stop it (asks first)   l  give it a time limit
-  d  no more alerts for it  f  which jobs to show
-  h  hide ended jobs        v  switch look
-  t  trace pen (monitor)    q  quit
-  The mouse works too: click a job, again to open it.";
+  d  I know: no more alerts f  All, Need you, ..., Ended
+  v  switch look   t  trace pen (monitor)   q  quit";
 
 /// Runs the window until the person quits.
 pub fn run(settings: Settings, look: Look, pen: Pen, demo: bool) -> std::io::Result<()> {
