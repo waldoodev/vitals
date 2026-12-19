@@ -85,8 +85,43 @@ fn reading(job: &JobView, now: i64) -> (String, Color) {
             format!("waiting on the network, {}", util::dur(silent)),
             BLUE,
         ),
-        State::Quiet => (format!("quiet for {}", util::dur(silent)), YELLOW),
+        State::Quiet => match &job.looping {
+            Some(l) => (format!("loops on {}", util::fit(&l.command, 24)), YELLOW),
+            None => (format!("quiet for {}", util::dur(silent)), YELLOW),
+        },
         State::New => ("just started".into(), DIM),
+        State::Asking => (
+            format!(
+                "asks: {}",
+                util::fit(job.prompt.as_deref().unwrap_or("a question"), 32)
+            ),
+            YELLOW,
+        ),
+        State::Left => (
+            format!(
+                "left running {}",
+                util::dur(now - job.agent_done.unwrap_or(now))
+            ),
+            PURPLE,
+        ),
+        State::Flawed => {
+            let (timeouts, errors) = job.lines.iter().fold((0, 0), |(t, e), l| match l.kind {
+                Kind::Timeout => (t + 1, e),
+                Kind::Error | Kind::RateLimit => (t, e + 1),
+                _ => (t, e),
+            });
+            let text = match (timeouts, errors) {
+                (0, 0) => "says done, check it".to_string(),
+                (n, 0) => format!("says done, {n} timeouts"),
+                (0, n) => format!("says done, {n} errors"),
+                (a, b) => format!("says done, {a} timeouts {b} err"),
+            };
+            (text, ORANGE)
+        }
+        State::Serving => match job.listens.first() {
+            Some(port) => (format!("serving on port {port}"), BLUE),
+            None => ("serving".into(), BLUE),
+        },
     }
 }
 
@@ -425,6 +460,15 @@ fn advice(job: &JobView) -> Option<&'static str> {
         State::Errors => "The output says what fails (Enter).",
         State::Over => "Stop it (S), or give it more time (L).",
         State::Died => "It ended with an error: the last lines of output say why (Enter).",
+        State::Asking => {
+            "Nobody can answer it in the background. Stop it (S) and run it again with the answer given, like --yes."
+        }
+        State::Left => {
+            "The subagent that started it is done, so nobody reads it. Stop it (S) if nothing needs it."
+        }
+        State::Flawed => {
+            "Do not trust \"done\" yet: the output shows what failed on the way (Enter). Check its results."
+        }
         _ => return None,
     })
 }

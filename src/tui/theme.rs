@@ -73,6 +73,10 @@ pub(super) fn classic_color(state: State) -> Color {
         State::Ghost => PURPLE,
         State::Done => DIM,
         State::Died => RED,
+        State::Asking => YELLOW,
+        State::Left => PURPLE,
+        State::Flawed => ORANGE,
+        State::Serving => BLUE,
     }
 }
 
@@ -91,6 +95,10 @@ pub(super) fn ward_color(state: State) -> Color {
         State::Ghost => ward::PURPLE,
         State::Done => ward::GREEN_DIM,
         State::Died => ward::RED,
+        State::Asking => ward::YELLOW,
+        State::Left => ward::PURPLE,
+        State::Flawed => ward::ORANGE,
+        State::Serving => ward::CYAN,
     }
 }
 
@@ -109,13 +117,14 @@ pub(super) fn ward_word(state: State) -> &'static str {
         State::Ghost => "NO SIGNAL",
         State::Done => "DONE",
         State::Died => "FAILED",
+        State::Asking => "ASKING",
+        State::Left => "LEFT BEHIND",
+        State::Flawed => "DONE?",
+        State::Serving => "SERVING",
     }
 }
 
 /// States that sound the alarm.
 pub(super) fn alarming(state: State) -> bool {
-    matches!(
-        state,
-        State::Stuck | State::Ghost | State::Timeouts | State::Errors | State::Over | State::Died
-    )
+    state.alarming()
 }

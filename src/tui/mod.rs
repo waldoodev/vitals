@@ -792,25 +792,26 @@ fn text_color(look: Look) -> Color {
     }
 }
 
-const HELP: &str = "Every program your AI agents started, live.
-
-WHAT THE STATES MEAN
-  LIVE       it prints
-  WORKING    it works (processor, disk) without printing
-  QUIET      nothing for a while, not long enough to worry
-  WAITING    nothing for a while, a network call is open
-  TIMEOUTS   timeouts keep coming in what it prints
-  OVER TIME  it runs longer than the limit you gave it
-  FLATLINE   no sign of life for far too long: stuck
-  NO SIGNAL  the agent thinks it runs, but nothing runs it
+const HELP: &str = "WHAT THE STATES MEAN
+  LIVE / BUSY  prints / works without printing
+  QUIET / WAIT quiet a while / a network call is open
+  SERVING      a server: quiet is fine
+  TIMEOUT      timeouts keep coming (ERRORS: errors)
+  OVER         past the time limit you gave it
+  STUCK        no life for too long, or an endless loop
+  ASKING       waits at a question nobody can answer
+  LEFT         its subagent is done, it still runs
+  GHOST        agent thinks it runs, nothing runs it
+  DONE?        says done, but had trouble: check it
+  DONE / DIED  it ended, and how
 
 KEYS
-  up/down  pick a job        enter  open its output   esc  back
-  s  stop it (asks first)    l  give it a time limit
-  d  no more alerts for it   f  show all / need you / running / ended
-  h  hide ended jobs         v  switch look
-  t  trace pen (monitor look)   q  quit
-  The mouse works too: click a job, click it again to open it.";
+  up/down  pick a job    enter  output    esc  back
+  s  stop it (asks first)   l  give it a time limit
+  d  no more alerts for it  f  which jobs to show
+  h  hide ended jobs        v  switch look
+  t  trace pen (monitor)    q  quit
+  The mouse works too: click a job, again to open it.";
 
 /// Runs the window until the person quits.
 pub fn run(settings: Settings, look: Look, pen: Pen, demo: bool) -> std::io::Result<()> {

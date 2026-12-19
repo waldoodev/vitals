@@ -5,6 +5,7 @@ use crate::monitor::{Job, Monitor, Settings, State};
 use crate::tui::{self, Look, Pen};
 use crate::util;
 use clap::{Parser, Subcommand};
+use std::collections::HashMap;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -51,16 +52,30 @@ enum Command {
         /// from its title or command.
         job: String,
         /// What to wait for. Any of: done, died, stuck, ghost, over,
-        /// timeouts, errors.
+        /// timeouts, errors, asking, left. "done" also wakes for "done?",
+        /// a job that ended well but had trouble on the way.
         #[arg(
             long,
             value_delimiter = ',',
-            default_value = "done,died,stuck,ghost,over,timeouts"
+            default_value = "done,died,stuck,ghost,over,timeouts,asking,left"
         )]
         until: Vec<String>,
         /// Give up after this long. Like 30m.
         #[arg(long, value_name = "TIME")]
         timeout: Option<String>,
+    },
+    /// Prints a line each time a job changes state, as it happens. Leave
+    /// it open in a terminal, or let an agent read it.
+    Watch {
+        /// Only jobs with these words in their title or command.
+        #[arg(long)]
+        only: Option<String>,
+        /// Stop after this long. Like 10m.
+        #[arg(long = "for", value_name = "TIME")]
+        duration: Option<String>,
+        /// One JSON object a line.
+        #[arg(long)]
+        json: bool,
     },
     /// Gives jobs a time limit. Past it a job is flagged, and with --stop it
     /// is stopped (only while the window or `vitals wait` runs).
@@ -142,6 +157,11 @@ pub fn run() -> i32 {
             until,
             timeout,
         }) => wait(settings, &job, &until, timeout.as_deref()),
+        Some(Command::Watch {
+            only,
+            duration,
+            json,
+        }) => watch(settings, only.as_deref(), duration.as_deref(), json),
         Some(Command::Limit {
             matches,
             time,
@@ -322,6 +342,11 @@ fn find<'a>(jobs: &'a [Job], text: &str) -> Result<&'a Job, String> {
             j.title.to_lowercase().contains(&lower) || j.command.to_lowercase().contains(&lower)
         })
         .collect();
+    // An old run of the same job is no reason to ask which one.
+    let running: Vec<&Job> = hits.iter().copied().filter(|j| j.ended.is_none()).collect();
+    if running.len() == 1 {
+        return Ok(running[0]);
+    }
     match hits.len() {
         1 => Ok(hits[0]),
         0 => Err(format!(
@@ -348,6 +373,10 @@ fn state_named(name: &str) -> Option<State> {
         "errors" => State::Errors,
         "quiet" => State::Quiet,
         "wait" => State::Wait,
+        "asking" | "asks" => State::Asking,
+        "left" => State::Left,
+        "done?" | "flawed" => State::Flawed,
+        "serving" | "server" => State::Serving,
         _ => return None,
     })
 }
@@ -362,6 +391,10 @@ fn wait(mut settings: Settings, text: &str, until: &[String], timeout: Option<&s
                 return 2;
             }
         }
+    }
+    // A job that says it is done, but had trouble on the way, has ended too.
+    if wanted.contains(&State::Done) && !wanted.contains(&State::Flawed) {
+        wanted.push(State::Flawed);
     }
     let limit = match timeout.map(parse_duration) {
         Some(None) => {
@@ -400,6 +433,93 @@ fn wait(mut settings: Settings, text: &str, until: &[String], timeout: Option<&s
         std::thread::sleep(Duration::from_secs(1));
         monitor.tick();
     }
+}
+
+/// A line each time a job changes state.
+fn watch(mut settings: Settings, only: Option<&str>, duration: Option<&str>, json: bool) -> i32 {
+    let limit = match duration.map(parse_duration) {
+        Some(None) => {
+            eprintln!("vitals: --for wants a time like 10m");
+            return 2;
+        }
+        Some(Some(s)) => Some(Duration::from_secs(s.max(1) as u64)),
+        None => None,
+    };
+    let words: Vec<String> = only
+        .map(|o| o.split_whitespace().map(|w| w.to_lowercase()).collect())
+        .unwrap_or_default();
+    settings.enforce = true;
+    let began = Instant::now();
+    let mut monitor = look_twice(settings);
+    let mut shown: HashMap<String, (State, String)> = HashMap::new();
+    // Jobs that ended before the watch began are old news.
+    let from = util::now() - 2;
+    for job in &monitor.jobs {
+        if job.ended.is_some_and(|e| e < from) {
+            shown.insert(job.key.clone(), (job.state, job.why.clone()));
+        }
+    }
+    if !json {
+        println!("vitals is watching. A line each time a job changes. Ctrl+C stops.");
+    }
+    loop {
+        for job in &monitor.jobs {
+            if job.state == State::New {
+                continue;
+            }
+            let text = format!("{} {}", job.title, job.command).to_lowercase();
+            if !words.iter().all(|w| text.contains(w.as_str())) {
+                continue;
+            }
+            // A new state, or the same bad state with a new reason.
+            let changed = match shown.get(&job.key) {
+                None => true,
+                Some((state, why)) => {
+                    *state != job.state
+                        || (job.state.alarming() && first_words(why) != first_words(&job.why))
+                }
+            };
+            if !changed {
+                continue;
+            }
+            shown.insert(job.key.clone(), (job.state, job.why.clone()));
+            if json {
+                let line = serde_json::json!({
+                    "at": util::now(),
+                    "key": job.key,
+                    "title": job.title,
+                    "command": job.command,
+                    "state": job.state.tag(),
+                    "why": job.why,
+                });
+                println!("{line}");
+            } else {
+                println!(
+                    "{}  {:<7}  {}: {}",
+                    util::clock(util::now()),
+                    job.state.tag(),
+                    util::fit(&job.title, 60),
+                    job.why
+                );
+            }
+        }
+        let _ = std::io::stdout().flush();
+        if limit.is_some_and(|l| began.elapsed() >= l) {
+            return 0;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        monitor.tick();
+    }
+}
+
+/// The start of a reason, without the numbers that change every second.
+fn first_words(why: &str) -> String {
+    why.split(['.', ':'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_ascii_digit())
+        .collect()
 }
 
 fn limit(settings: Settings, matches: Option<String>, time: Option<String>, stop: bool) -> i32 {

@@ -265,6 +265,9 @@ fn advice(job: &JobView) -> Option<String> {
         State::Errors => "It keeps hitting errors: the output says which.".into(),
         State::Over => "Stop it (s), or give it more time (l).".into(),
         State::Died => "It ended with an error: the last lines of its output say why.".into(),
+        State::Asking => "Nobody can answer it in the background. Stop it (s) and run it again with the answer given, like --yes.".into(),
+        State::Left => "The subagent that started it is done, so nobody reads it. Stop it (s) if nothing needs it.".into(),
+        State::Flawed => "Do not trust \"done\" yet: its output shows what failed on the way. Check its results.".into(),
         State::Quiet | State::Wait if job.longest_gap > 0 => format!(
             "Quiet is normal for it: it has rested up to {} before. Called stuck only after {}.",
             util::dur(job.longest_gap),
@@ -338,7 +341,7 @@ impl App {
             .into_iter()
             .filter(|i| {
                 let s = self.snap.jobs[*i].state;
-                alarming(s) && s != State::Died
+                alarming(s) && !matches!(s, State::Died | State::Flawed)
             })
             .collect();
         list.sort_by_key(|i| std::cmp::Reverse(self.snap.jobs[*i].state.weight()));

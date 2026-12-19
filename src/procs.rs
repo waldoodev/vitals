@@ -141,6 +141,11 @@ impl Procs {
                     if fresh.cmd.is_empty() {
                         fresh.cmd = fresh.name.clone();
                     }
+                    // The first look gives what it read and wrote in its
+                    // whole life. That is only news if it just started.
+                    if now - start > 3 {
+                        fresh.io = 0;
+                    }
                     self.all.insert(pid, fresh);
                 }
             }

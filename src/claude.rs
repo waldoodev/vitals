@@ -204,6 +204,10 @@ pub struct Command {
     pub description: String,
     pub at: i64,
     pub background: bool,
+    /// Its result has come back: a command the agent waited for is over.
+    pub answered: bool,
+    /// The background task it started.
+    pub task: Option<String>,
 }
 
 /// What a background subagent was asked, until its result arrives.
@@ -313,8 +317,16 @@ impl Transcript {
             return;
         }
         let at = at.or(self.last_line_at).unwrap_or(0);
-        if has(Needle::Notification) {
-            self.notifications(&String::from_utf8_lossy(raw), at);
+        if has(Needle::Notification)
+            && let Ok(v) = serde_json::from_slice::<Value>(raw)
+        {
+            // Only notices Claude Code delivered, not the same words inside
+            // something the agent wrote or a command printed.
+            let mut texts = Vec::new();
+            notification_texts(&v, &mut texts);
+            for text in texts {
+                self.notifications(&text, at);
+            }
         }
         let tool_use = has(Needle::ToolUse);
         let shell = has(Needle::Bash) || has(Needle::PowerShell);
@@ -375,6 +387,8 @@ impl Transcript {
                         description: input["description"].as_str().unwrap_or("").to_string(),
                         at,
                         background,
+                        answered: false,
+                        task: None,
                     });
                 }
                 Some("Agent" | "Task") => {
@@ -405,6 +419,10 @@ impl Transcript {
             .and_then(|items| items.iter().find_map(|i| i["tool_use_id"].as_str()))
             .unwrap_or("")
             .to_string();
+        if let Some(command) = self.commands.iter_mut().rev().find(|c| c.id == tool_use_id) {
+            command.answered = true;
+            command.task = result["backgroundTaskId"].as_str().map(str::to_string);
+        }
         if let Some(task_id) = result["backgroundTaskId"].as_str() {
             let command = self.commands.iter().rev().find(|c| c.id == tool_use_id);
             let output = result["backgroundOutputPath"].as_str().map(PathBuf::from);
@@ -548,13 +566,29 @@ impl Transcript {
             });
             if task.title.is_empty() {
                 // `Background command "Find the helper" completed (exit code 0)`
-                if let Some(open) = summary.find("\\\"")
-                    && let Some(close) = summary[open + 2..].find("\\\"")
+                if let Some(open) = summary.find('"')
+                    && let Some(close) = summary[open + 1..].find('"')
                 {
-                    task.title = summary[open + 2..open + 2 + close].to_string();
+                    task.title = summary[open + 1..open + 1 + close].to_string();
                 }
             }
             if status == "running" {
+                continue;
+            }
+            // A notice with no status is news about a running task ("appears
+            // to be waiting for interactive input"), unless it says it ended.
+            let lower = summary.to_lowercase();
+            let says_ended = [
+                "completed",
+                "failed",
+                "exited",
+                "stopped",
+                "killed",
+                "finished",
+            ]
+            .iter()
+            .any(|w| lower.contains(w));
+            if status.is_empty() && !says_ended {
                 continue;
             }
             if task.ended.is_none() {
@@ -567,6 +601,35 @@ impl Transcript {
                 task.exit_code = exit_code;
             }
         }
+    }
+}
+
+/// The texts in a transcript line that are task notices Claude Code
+/// delivered: not what the agent wrote (its messages and tool calls), and
+/// not what a tool printed (a file or a log that holds such a notice).
+fn notification_texts(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("assistant")
+                || map.get("type").and_then(Value::as_str) == Some("tool_result")
+                || map.get("type").and_then(Value::as_str) == Some("tool_use")
+            {
+                return;
+            }
+            for (key, value) in map {
+                if key == "toolUseResult" || key == "input" {
+                    continue;
+                }
+                notification_texts(value, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                notification_texts(item, out);
+            }
+        }
+        Value::String(text) if text.contains("<task-notification>") => out.push(text.clone()),
+        _ => {}
     }
 }
 
@@ -697,7 +760,9 @@ pub fn summarize_line(line: &str) -> Vec<String> {
 /// Whether a command line is Claude Code's shell wrapper, which reads the
 /// real command from stdin and so does not show it.
 pub fn is_wrapper(cmdline: &str) -> bool {
-    cmdline.contains("__claude_line") || cmdline.contains("__CLAUDE_MARK_PATH")
+    cmdline.contains("__claude_line")
+        || cmdline.contains("__CLAUDE_MARK_PATH")
+        || cmdline.to_ascii_lowercase().contains("conhost.exe")
 }
 
 pub fn command_in_shell(cmdline: &str) -> Option<String> {
@@ -714,6 +779,11 @@ pub fn command_in_shell(cmdline: &str) -> Option<String> {
                 chars.next();
                 chars.next();
                 continue;
+            }
+            // Newer versions hand the command over on stdin: the line only
+            // names the variable that holds it.
+            if out.contains("__claude_line") {
+                return None;
             }
             return Some(out);
         }
@@ -743,6 +813,9 @@ mod tests {
             r#"{"type":"user","timestamp":"2026-12-18T17:31:12.814Z","message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"Command running in background with ID: bwq"}]},"toolUseResult":{"stdout":"","backgroundTaskId":"bwq","backgroundOutputPath":"C:\\tmp\\tasks\\bwq.output"}}"#,
             r#"{"type":"attachment","timestamp":"2026-12-18T18:32:00.763Z","attachment":{"type":"task_status","taskId":"bwq","taskType":"local_bash","description":"Watch queue q3","status":"running","outputFilePath":"C:\\tmp\\tasks\\bwq.output"}}"#,
         ]);
+        // The command knows the task it started, and that it is answered.
+        assert!(t.commands[0].answered);
+        assert_eq!(t.commands[0].task.as_deref(), Some("bwq"));
         let task = &t.tasks["bwq"];
         assert_eq!(task.title, "Watch queue q3");
         assert_eq!(task.command, "python -u watch.py q3 600");
@@ -776,6 +849,29 @@ mod tests {
         assert_eq!(task.end_status.as_deref(), Some("completed"));
         assert_eq!(task.exit_code, Some(3));
         assert_eq!(task.title, "Find the helper");
+    }
+
+    /// Claude Code tells the agent a task looks stuck at a prompt. The task
+    /// still runs: that notice is not its end.
+    #[test]
+    fn a_waiting_for_input_notice_does_not_end_the_task() {
+        let t = transcript(&[
+            r#"{"type":"user","timestamp":"2026-12-19T04:44:00.000Z","message":{"content":"<task-notification>\n<task-id>b24</task-id>\n<tool-use-id>toolu_9</tool-use-id>\n<output-file>C:\\Users\\x\\b24.output</output-file>\n<summary>Background command \"Ask\" appears to be waiting for interactive input</summary>\n</task-notification>\nLast output:\nDelete them too? [y/N]"}}"#,
+        ]);
+        let task = &t.tasks["b24"];
+        assert!(task.ended.is_none(), "{task:?}");
+        assert_eq!(task.title, "Ask");
+    }
+
+    /// A notice quoted in what the agent wrote, or in what a command
+    /// printed, is not a notice.
+    #[test]
+    fn notices_inside_tool_calls_and_their_output_are_not_read() {
+        let t = transcript(&[
+            r#"{"type":"assistant","timestamp":"2026-12-19T04:44:00.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Edit","input":{"new_string":"<task-notification>\n<task-id>bfake1</task-id>\n<status>completed</status>\n<summary>Background command \"Ask\" completed</summary>\n</task-notification>"}}]}}"#,
+            r#"{"type":"user","timestamp":"2026-12-19T04:44:01.000Z","message":{"content":[{"tool_use_id":"toolu_2","type":"tool_result","content":"<task-notification>\n<task-id>bfake2</task-id>\n<status>completed</status>\n</task-notification>"}]}}"#,
+        ]);
+        assert!(t.tasks.is_empty(), "{:?}", t.tasks.keys());
     }
 
     #[test]

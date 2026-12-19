@@ -766,6 +766,15 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         limit,
         orphan,
         ghost_since,
+        listens: if spec.act == Act::Server {
+            vec![5173]
+        } else {
+            Vec::new()
+        },
+        agent_done: None,
+        shells_left: 0,
+        prompt: None,
+        looping: None,
         tree,
     }
 }

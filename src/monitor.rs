@@ -10,7 +10,7 @@
 //! stuck after eleven.
 
 use crate::agents;
-use crate::classify::{Kind, classify};
+use crate::classify::{self, Kind, classify};
 use crate::claude::{self, TaskKind, Transcript};
 use crate::follow::Follow;
 use crate::limits::{Limits, Rule};
@@ -30,6 +30,12 @@ const KEEP_MINUTES: usize = 240;
 const BACKLOG: u64 = 48 * 1024;
 /// A job is watched this long before it is judged.
 const SETTLE: i64 = 8;
+/// How far back the programs a job starts are counted, to see a loop.
+const LOOP_WINDOW: i64 = 120;
+/// Quiet this long at a question, and it is waiting for an answer.
+const ASK_AFTER: i64 = 10;
+/// A shell still running this long after its subagent finished is left.
+const LEFT_AFTER: i64 = 60;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -85,6 +91,14 @@ pub enum State {
     Done,
     /// Ended badly: an error code, killed, failed.
     Died,
+    /// Waits for someone to type an answer, where nobody can.
+    Asking,
+    /// Still runs after the subagent that started it has finished.
+    Left,
+    /// Ended "well", but its output had timeouts or errors on the way.
+    Flawed,
+    /// A server: listens for visitors, quiet is normal.
+    Serving,
 }
 
 impl State {
@@ -102,6 +116,10 @@ impl State {
             State::Ghost => "GHOST",
             State::Done => "DONE",
             State::Died => "DIED",
+            State::Asking => "ASKING",
+            State::Left => "LEFT",
+            State::Flawed => "DONE?",
+            State::Serving => "SERVING",
         }
     }
 
@@ -109,19 +127,38 @@ impl State {
     pub fn weight(self) -> u8 {
         match self {
             State::Stuck | State::Ghost => 9,
+            State::Asking => 8,
             State::Died => 7,
-            State::Over => 6,
-            State::Timeouts | State::Errors => 5,
+            State::Over | State::Left => 6,
+            State::Timeouts | State::Errors | State::Flawed => 5,
             State::Wait => 3,
             State::Quiet => 2,
-            State::New | State::Live | State::Busy => 1,
+            State::New | State::Live | State::Busy | State::Serving => 1,
             State::Done => 0,
         }
     }
 
     pub fn ended(self) -> bool {
-        matches!(self, State::Done | State::Died | State::Ghost)
+        matches!(
+            self,
+            State::Done | State::Died | State::Ghost | State::Flawed
+        )
     }
+
+    /// Worth an alert and a place on top of the window.
+    pub fn alarming(self) -> bool {
+        self.weight() >= 5
+    }
+}
+
+/// A job that only runs the same short commands again and again, like
+/// `while ...; do sleep 5; done`, and prints nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Loop {
+    /// The command it runs most.
+    pub command: String,
+    /// How many times in the last two minutes.
+    pub times: usize,
 }
 
 /// Where a job came from.
@@ -257,6 +294,23 @@ pub struct Job {
     /// A job vitals stopped because it went over its limit.
     pub stopped_by_limit: bool,
     seen_life: bool,
+    /// Ports it listens on: it is a server.
+    pub listens: Vec<u16>,
+    /// When the subagent that started it finished.
+    pub agent_done: Option<i64>,
+    /// For a subagent: shells it started that still run.
+    pub shells_left: usize,
+    /// The question it printed last, if it is waiting at one.
+    pub prompt: Option<String>,
+    /// It only re-runs the same short commands and prints nothing.
+    pub looping: Option<Loop>,
+    /// When a `sleep` it runs on purpose is over, if one runs now.
+    pub sleeping: Option<(i64, String)>,
+    /// Programs of the job already seen, and when new ones started.
+    known_pids: HashSet<u32>,
+    spawns: VecDeque<(i64, String)>,
+    /// How many `sleep`s it has started: one is a pause, many are a loop.
+    sleeps_seen: u32,
 }
 
 /// Something that just went wrong, once per change.
@@ -291,6 +345,7 @@ struct Found {
     by_agent: Option<String>,
     orphan: bool,
     ghost_since: Option<i64>,
+    agent_done: Option<i64>,
 }
 
 pub struct Monitor {
@@ -300,6 +355,10 @@ pub struct Monitor {
     pub sessions: Vec<Session>,
     pub jobs: Vec<Job>,
     conns: HashMap<u32, Vec<Conn>>,
+    /// Tasks too new to judge this look: their jobs stand as they are.
+    unsure: HashSet<String>,
+    /// Program -> ports it listens on.
+    listening: HashMap<u32, Vec<u16>>,
     /// Program -> files it has open for writing, from the last look.
     open: HashMap<u32, Vec<PathBuf>>,
     exits: Exits,
@@ -323,6 +382,8 @@ impl Monitor {
             sessions: Vec::new(),
             jobs: Vec::new(),
             conns: HashMap::new(),
+            listening: HashMap::new(),
+            unsure: HashSet::new(),
             open: HashMap::new(),
             exits: Exits::default(),
             limits,
@@ -361,6 +422,7 @@ impl Monitor {
                 .flat_map(|j| j.pids.iter().copied())
                 .collect();
             self.conns = sys::connections(&pids);
+            self.listening = sys::listening(&pids);
             lap("conns");
         }
         self.measure(now);
@@ -428,6 +490,7 @@ impl Monitor {
     fn discover(&mut self, now: i64) -> Vec<Found> {
         let mut sessions = Vec::new();
         let mut found: Vec<Found> = Vec::new();
+        self.unsure.clear();
         let me = self.procs.me();
         // Programs already placed in a job, so nothing is counted twice.
         let mut placed: HashSet<u32> = HashSet::new();
@@ -505,6 +568,17 @@ impl Monitor {
                     }
                 }
             }
+            // Subagents that have finished, and when.
+            let finished_agents: HashMap<String, i64> = tasks
+                .values()
+                .filter(|t| t.kind == TaskKind::Agent)
+                .filter_map(|t| t.ended.map(|e| (t.id.clone(), e)))
+                .collect();
+            let agent_done_of = |task: &claude::Task| {
+                task.by_agent
+                    .as_ref()
+                    .and_then(|a| finished_agents.get(a).copied())
+            };
             let title = window
                 .name
                 .clone()
@@ -532,6 +606,7 @@ impl Monitor {
                 start: i64,
             }
             let mut shells: Vec<Shell> = Vec::new();
+            let mut own_tasks: HashSet<String> = HashSet::new();
             for &child in self.procs.children(window.pid) {
                 let Some(p) = self.procs.get(child) else {
                     continue;
@@ -545,8 +620,21 @@ impl Monitor {
                 let mut pids = vec![child];
                 pids.extend(self.procs.descendants(child));
                 if pids.contains(&me) {
-                    // The shell that runs vitals itself.
+                    // The shell that runs vitals itself: not a job, and its
+                    // task is not a ghost.
                     placed.extend(pids.iter().copied());
+                    let inner = claude::command_in_shell(&p.cmd);
+                    for t in tasks.values() {
+                        let fits = match &inner {
+                            Some(inner) => squash(inner) == squash(&t.command),
+                            None => {
+                                t.command.contains("vitals") && (t.started - p.start).abs() <= 120
+                            }
+                        };
+                        if t.ended.is_none() && fits {
+                            own_tasks.insert(t.id.clone());
+                        }
+                    }
                     continue;
                 }
                 placed.extend(pids.iter().copied());
@@ -584,7 +672,7 @@ impl Monitor {
                 }
             }
             pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
-            let mut matched_tasks: HashSet<String> = HashSet::new();
+            let mut matched_tasks: HashSet<String> = own_tasks;
             let mut task_of: HashMap<usize, String> = HashMap::new();
             for (_, i, id) in pairs {
                 if task_of.contains_key(&i) || matched_tasks.contains(&id) {
@@ -607,14 +695,35 @@ impl Monitor {
                 let task = task_of.get(&i).and_then(|id| tasks.get(id));
                 let main = self.main_of(&pids);
                 // What it runs: as the agent wrote it, else what is inside.
+                // A command that is over, or whose task ended or runs
+                // elsewhere, is not what this shell runs.
+                let could_be = |c: &claude::Command| {
+                    !(c.answered && !c.background)
+                        && c.task.as_ref().is_none_or(|t| {
+                            !matched_tasks.contains(t)
+                                && tasks.get(t).is_none_or(|t| t.ended.is_none())
+                        })
+                };
                 let ran = if inner.is_none() {
                     all_commands
                         .iter()
-                        .filter(|(s, _)| *s == key)
+                        .filter(|(s, c)| *s == key && could_be(c))
                         .map(|(_, c)| (fit(&c.command, c.at, start, &inside), c))
                         .filter(|(score, _)| *score > 0.0)
                         .max_by(|a, b| a.0.total_cmp(&b.0))
                         .map(|(_, c)| c.clone())
+                        .or_else(|| {
+                            // Nothing inside to go by (PowerShell gets its
+                            // command out of sight): the one command the
+                            // agent sent in the same few seconds.
+                            let close: Vec<_> = all_commands
+                                .iter()
+                                .filter(|(s, c)| {
+                                    *s == key && could_be(c) && (-2..=5).contains(&(start - c.at))
+                                })
+                                .collect();
+                            (close.len() == 1).then(|| close[0].1.clone())
+                        })
                 } else {
                     None
                 };
@@ -650,6 +759,7 @@ impl Monitor {
                             by_agent: task.by_agent.clone(),
                             orphan: false,
                             ghost_since: None,
+                            agent_done: agent_done_of(task),
                         });
                     }
                     None => {
@@ -657,6 +767,21 @@ impl Monitor {
                         // Quick commands come and go; only ones that take a
                         // while are worth a row.
                         if now - started < 3 {
+                            continue;
+                        }
+                        // A command the agent sent to the background whose
+                        // task is not written down yet: it will be in a
+                        // moment, as that task.
+                        let background = all_commands.iter().any(|(s, c)| {
+                            *s == key
+                                && c.background
+                                && now - c.at < 60
+                                && (inner
+                                    .as_ref()
+                                    .is_some_and(|i| squash(i) == squash(&c.command))
+                                    || ran.as_ref().is_some_and(|r| r.id == c.id))
+                        });
+                        if background {
                             continue;
                         }
                         let description = match &inner {
@@ -692,17 +817,13 @@ impl Monitor {
                             by_agent: None,
                             orphan: false,
                             ghost_since: None,
+                            agent_done: None,
                         });
                     }
                 }
             }
 
             // Tasks with no program running them: ended, a subagent, or a ghost.
-            let dead_agents: HashSet<String> = tasks
-                .values()
-                .filter(|t| t.kind == TaskKind::Agent && t.ended.is_some())
-                .map(|t| t.id.clone())
-                .collect();
             for task in tasks.values() {
                 if matched_tasks.contains(&task.id) {
                     continue;
@@ -731,6 +852,7 @@ impl Monitor {
                     by_agent: task.by_agent.clone(),
                     orphan: false,
                     ghost_since: None,
+                    agent_done: agent_done_of(task),
                 };
                 if let Some(ended) = task.ended {
                     if now - ended < self.settings.keep_ended {
@@ -745,12 +867,11 @@ impl Monitor {
                     found.push(Found { transcript, ..base });
                     continue;
                 }
-                // A shell task nothing runs. Only judge it once the whole
-                // transcript is read, and give a new task a moment to start.
-                if !caught_up || now - task.started < 30 || now - task.started > 7 * 86_400 {
-                    continue;
-                }
-                // Something may still hold its output file open.
+                // A shell task its shell no longer runs. The shell Claude
+                // Code starts it with often exits after a few seconds and
+                // leaves the job running on its own: what holds the task's
+                // output file open is the job.
+                let recent = now - task.started <= 7 * 86_400;
                 let holders: Vec<u32> = task
                     .output
                     .as_ref()
@@ -764,7 +885,7 @@ impl Monitor {
                             .collect()
                     })
                     .unwrap_or_default();
-                if !holders.is_empty() {
+                if recent && !holders.is_empty() {
                     let mut pids = holders.clone();
                     for h in &holders {
                         pids.extend(self.procs.descendants(*h));
@@ -781,6 +902,15 @@ impl Monitor {
                     });
                     continue;
                 }
+                // Nothing runs it. Only judge it once the whole transcript is
+                // read, and give a new task a moment to start.
+                if !caught_up || now - task.started < 30 || !recent {
+                    // Too soon to tell: what is known about it stands.
+                    if recent {
+                        self.unsure.insert(format!("task:{}", task.id));
+                    }
+                    continue;
+                }
                 let last_sign = task
                     .output
                     .as_ref()
@@ -788,10 +918,7 @@ impl Monitor {
                     .and_then(|m| m.modified().ok())
                     .map(util::unix_of)
                     .unwrap_or(task.started);
-                let started_by_finished_agent = task
-                    .by_agent
-                    .as_ref()
-                    .is_some_and(|a| dead_agents.contains(a));
+                let started_by_finished_agent = agent_done_of(task).is_some();
                 found.push(Found {
                     ghost_since: Some(last_sign.max(task.started)),
                     orphan: started_by_finished_agent,
@@ -882,6 +1009,7 @@ impl Monitor {
                     by_agent: None,
                     orphan: false,
                     ghost_since: None,
+                    agent_done: None,
                 });
             }
         }
@@ -895,6 +1023,7 @@ impl Monitor {
             .filter(|p| {
                 p.pid != me
                     && p.start >= oldest - 5
+                    && !agents::is_helper(p)
                     && !placed.contains(&p.pid)
                     && !agent_pids.contains(&p.pid)
                     && p.parent.is_none_or(|pp| !self.procs.alive(pp))
@@ -947,6 +1076,7 @@ impl Monitor {
                 by_agent: None,
                 orphan: !sessions.iter().any(|s| s.key == *session),
                 ghost_since: None,
+                agent_done: None,
             });
         }
 
@@ -975,6 +1105,10 @@ impl Monitor {
 
     fn merge(&mut self, found: Vec<Found>, now: i64) {
         let mut seen: HashSet<String> = HashSet::new();
+        // Programs that belong to a job this look. A command whose program
+        // is now in another job (its task showed up) has not ended: it moved.
+        let taken: HashSet<u32> = found.iter().flat_map(|f| f.pids.iter().copied()).collect();
+        let mut moved: HashSet<String> = HashSet::new();
         for f in found {
             if !seen.insert(f.key.clone()) {
                 continue;
@@ -988,6 +1122,7 @@ impl Monitor {
                     job.believed_at = f.believed_at;
                     job.orphan = f.orphan;
                     job.ghost_since = f.ghost_since;
+                    job.agent_done = f.agent_done;
                     if !f.title.is_empty() {
                         job.title = f.title.clone();
                     }
@@ -1060,6 +1195,15 @@ impl Monitor {
                         ghost_since: f.ghost_since,
                         stopped_by_limit: false,
                         seen_life: false,
+                        listens: Vec::new(),
+                        agent_done: f.agent_done,
+                        shells_left: 0,
+                        prompt: None,
+                        looping: None,
+                        known_pids: HashSet::new(),
+                        spawns: VecDeque::new(),
+                        sleeping: None,
+                        sleeps_seen: 0,
                     });
                 }
             }
@@ -1067,6 +1211,15 @@ impl Monitor {
         // Jobs no longer found have ended.
         for job in &mut self.jobs {
             if seen.contains(&job.key) || job.ended.is_some() {
+                continue;
+            }
+            if matches!(job.origin, Origin::Command | Origin::Detached)
+                && job.root.is_some_and(|r| taken.contains(&r))
+            {
+                moved.insert(job.key.clone());
+                continue;
+            }
+            if self.unsure.contains(&job.key) {
                 continue;
             }
             job.ended = Some(now);
@@ -1081,6 +1234,9 @@ impl Monitor {
         }
         let keep = self.settings.keep_ended;
         self.jobs.retain(|j| {
+            if moved.contains(&j.key) {
+                return false;
+            }
             let ended_for = j.ended.map(|e| now - e).unwrap_or(0);
             match j.origin {
                 Origin::Command => ended_for < 60,
@@ -1150,6 +1306,7 @@ impl Monitor {
 
     fn measure(&mut self, now: i64) {
         for job in &mut self.jobs {
+            let reports = is_vitals(&job.command);
             if job.ended.is_some() && job.outputs.iter().all(|o| o.size > 0 || o.missing) {
                 // Read the last lines once more, then leave it.
                 if !job.seconds.is_empty() {
@@ -1173,7 +1330,13 @@ impl Monitor {
                 // A file found later than its job: its old lines are not new.
                 let old = first_look || fresh.backlog;
                 for text in fresh.lines {
-                    let kind = classify(&text);
+                    // Vitals' own reports name other jobs' timeouts and
+                    // errors: they are not its own.
+                    let kind = if reports {
+                        Kind::Plain
+                    } else {
+                        classify(&text)
+                    };
                     if !old {
                         second.lines += 1;
                         job.totals.lines += 1;
@@ -1213,7 +1376,54 @@ impl Monitor {
             while job.lines.len() > KEEP_LINES {
                 job.lines.pop_front();
             }
+            // Programs that joined the job since the last look. A job that
+            // only starts the same short commands again and again (`sleep
+            // 5`, `pgrep`, `curl localhost`) is waiting in a loop, not
+            // working, however busy starting them keeps the processor.
+            for pid in &job.pids {
+                if !job.known_pids.contains(pid)
+                    && let Some(p) = self.procs.get(*pid)
+                {
+                    if !first_look {
+                        job.spawns.push_back((now, p.cmd.clone()));
+                    }
+                    if sleep_seconds(&p.cmd).is_some() {
+                        job.sleeps_seen += 1;
+                    }
+                }
+            }
+            // A `sleep 300` the agent asked for is a pause, not a hang. Only
+            // the first one: a job that keeps starting them is a loop.
+            job.sleeping = if job.sleeps_seen <= 1 {
+                job.pids
+                    .iter()
+                    .filter_map(|pid| self.procs.get(*pid))
+                    .filter(|p| p.alive)
+                    .find_map(|p| {
+                        sleep_seconds(&p.cmd).map(|s| (p.start + s, util::short_command(&p.cmd)))
+                    })
+            } else {
+                None
+            };
+            job.known_pids = job.pids.iter().copied().collect();
+            while job
+                .spawns
+                .front()
+                .is_some_and(|(at, _)| now - at > LOOP_WINDOW)
+            {
+                job.spawns.pop_front();
+            }
+            let mut starts: HashMap<&str, usize> = HashMap::new();
+            for (_, cmd) in &job.spawns {
+                *starts.entry(cmd.as_str()).or_default() += 1;
+            }
+            let repeated: HashSet<String> = starts
+                .iter()
+                .filter(|(_, n)| **n >= 3)
+                .map(|(c, _)| c.to_string())
+                .collect();
             let (mut cpu, mut io, mut memory) = (0f32, 0u64, 0u64);
+            let mut work_cpu = 0f32;
             for pid in &job.pids {
                 if let Some(p) = self.procs.get(*pid)
                     && p.alive
@@ -1221,6 +1431,9 @@ impl Monitor {
                     cpu += p.cpu;
                     io += p.io;
                     memory += p.memory;
+                    if !repeated.contains(&p.cmd) {
+                        work_cpu += p.cpu;
+                    }
                 }
             }
             job.cpu = cpu;
@@ -1233,6 +1446,16 @@ impl Monitor {
                 .flatten()
                 .cloned()
                 .collect();
+            let mut listens: Vec<u16> = job
+                .pids
+                .iter()
+                .filter_map(|pid| self.listening.get(pid))
+                .flatten()
+                .copied()
+                .collect();
+            listens.sort_unstable();
+            listens.dedup();
+            job.listens = listens;
             second.cpu = cpu;
             second.io = io + data_growth;
             if second.bytes > 0 {
@@ -1244,12 +1467,62 @@ impl Monitor {
                 let written = job
                     .outputs
                     .iter()
-                    .filter(|o| !o.binary)
+                    .filter(|o| !o.binary && o.size > 0)
                     .filter_map(|o| o.modified)
                     .max();
                 job.last_output = written.or(job.last_output);
             }
-            let lively = second.bytes > 0 || cpu >= 1.0 || io >= 16 * 1024 || data_growth > 0;
+            let quiet_for_a_while = job.last_output.is_none_or(|t| now - t > LOOP_WINDOW)
+                && now - job.started > LOOP_WINDOW;
+            let was_looping = job.looping.is_some();
+            job.looping = if !repeated.is_empty()
+                && quiet_for_a_while
+                && second.bytes == 0
+                && data_growth == 0
+            {
+                starts
+                    .iter()
+                    .filter(|(c, _)| repeated.contains(**c))
+                    .max_by_key(|(c, n)| (**n, std::cmp::Reverse(c.len())))
+                    .map(|(c, n)| Loop {
+                        command: util::short_command(c),
+                        times: *n,
+                    })
+            } else {
+                None
+            };
+            if job.looping.is_some() && !was_looping {
+                // The loop going round was never life: it has been waiting
+                // since it last printed.
+                job.last_life = Some(job.last_output.unwrap_or(job.started).max(job.started));
+            }
+            // The question it is waiting at, if any: a prompt is printed
+            // with no newline after it, or ends a line that wants an answer.
+            job.prompt = if job.ended.is_none() {
+                let open = job
+                    .outputs
+                    .iter()
+                    .filter(|o| !o.binary && !o.is_transcript())
+                    .find_map(|o| o.pending_text());
+                match open {
+                    Some(text) if classify::asks(&text, true) => Some(text.trim().to_string()),
+                    _ => job
+                        .lines
+                        .back()
+                        .filter(|l| classify::asks(&l.text, false))
+                        .map(|l| l.text.trim().to_string()),
+                }
+            } else {
+                None
+            };
+            let lively = second.bytes > 0
+                || data_growth > 0
+                || if job.looping.is_some() {
+                    // Only real work counts, not the loop going round.
+                    work_cpu >= 25.0
+                } else {
+                    cpu >= 1.0 || io >= 16 * 1024
+                };
             if lively && job.ended.is_none() {
                 if let Some(last) = job.last_life {
                     let gap = now - last;
@@ -1301,7 +1574,24 @@ impl Monitor {
     fn judge(&mut self, now: i64) {
         let base_stuck = self.settings.stuck_after;
         let mut alerts = Vec::new();
+        // Shells each subagent started that still run.
+        let mut running_by_agent: HashMap<String, usize> = HashMap::new();
+        for job in &self.jobs {
+            if job.ended.is_none()
+                && job.ghost_since.is_none()
+                && let Some(agent) = &job.by_agent
+            {
+                *running_by_agent.entry(agent.clone()).or_default() += 1;
+            }
+        }
         for job in &mut self.jobs {
+            if let Origin::Task {
+                id,
+                kind: TaskKind::Agent,
+            } = &job.origin
+            {
+                job.shells_left = running_by_agent.get(id).copied().unwrap_or(0);
+            }
             job.limit = self
                 .limits
                 .for_job(&job.key, &job.command, &job.title)
@@ -1309,15 +1599,7 @@ impl Monitor {
             let (state, why) = verdict(job, now, base_stuck);
             job.state = state;
             job.why = why;
-            let worth = matches!(
-                state,
-                State::Stuck
-                    | State::Ghost
-                    | State::Died
-                    | State::Over
-                    | State::Timeouts
-                    | State::Errors
-            );
+            let worth = state.alarming();
             let before = self.alerted.get(&job.key).copied();
             if worth && before != Some(state) && !self.dismissed.contains(&job.key) {
                 alerts.push(Alert {
@@ -1449,7 +1731,9 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
     }
     if let Some(ended) = job.ended {
         let note = job.end_note.as_deref().unwrap_or("");
-        let bad = job.exit_code.is_some_and(|c| c != 0)
+        // A command the agent waits for: the agent sees how it ended itself.
+        let foreground = job.origin == Origin::Command;
+        let bad = !foreground && job.exit_code.is_some_and(|c| c != 0)
             || matches!(note, "failed" | "killed" | "error" | "stopped");
         let how = match (job.exit_code, note) {
             (Some(code), _) => format!("exit code {code}"),
@@ -1461,12 +1745,126 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
         } else {
             ""
         };
-        let text = format!(
-            "ended at {} ({how}{stopped}), after {}",
-            util::clock(ended),
-            util::dur(ended - job.started)
+        // The exit code of a command the agent waited for is the code of the
+        // shell Claude Code wraps it in, not the command's: leave it out.
+        let text = if foreground {
+            format!(
+                "ended at {}, after {}",
+                util::clock(ended),
+                util::dur(ended - job.started)
+            )
+        } else {
+            format!(
+                "ended at {} ({how}{stopped}), after {}",
+                util::clock(ended),
+                util::dur(ended - job.started)
+            )
+        };
+        let mut text = text;
+        let subagent = matches!(
+            job.origin,
+            Origin::Task {
+                kind: TaskKind::Agent,
+                ..
+            }
         );
-        return (if bad { State::Died } else { State::Done }, text);
+        if subagent && job.shells_left > 0 {
+            let n = job.shells_left;
+            text.push_str(&format!(
+                ". {n} shell{} it started still run{}: see LEFT",
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "s" } else { "" }
+            ));
+        }
+        // The last lines say what really happened, whatever the exit code.
+        let tail: Vec<&OutLine> = job.lines.iter().rev().take(40).collect();
+        let no_answer = tail.iter().any(|l| classify::wanted_an_answer(&l.text));
+        // A yes/no question in the background gets no answer, and the
+        // program goes on with its default: often "no", sometimes "yes".
+        let asked = tail
+            .iter()
+            .rev()
+            .find(|l| classify::asks(&l.text, false) && !classify::only_a_pause(&l.text))
+            .map(|l| l.text.trim().to_string());
+        let ask_note = " It wanted someone to type an answer, and in the background nobody can: give the answer up front (often --yes, -y or -m), or run it yourself.";
+        if bad {
+            if let Some(line) = tail
+                .iter()
+                .find(|l| matches!(l.kind, Kind::Error | Kind::Timeout | Kind::RateLimit))
+            {
+                text.push_str(&format!(
+                    ". Last error: {}",
+                    util::fit(line.text.trim(), 120)
+                ));
+            }
+            if no_answer {
+                text.push('.');
+                text.push_str(ask_note);
+            }
+            return (State::Died, text);
+        }
+        // Stopped on purpose, by the agent or by vitals: how it went up to
+        // then is news, not a warning.
+        let stopped_on_purpose = note == "stopped by the agent" || job.stopped_by_limit;
+        if !subagent && !foreground {
+            let (mut timeouts, mut limits, mut errors) = (0, 0, 0);
+            let mut first: Option<&OutLine> = None;
+            for line in &job.lines {
+                // Claude Code's own mark when a task is stopped.
+                if line.text.trim() == "[killed]" {
+                    continue;
+                }
+                match line.kind {
+                    Kind::Timeout => timeouts += 1,
+                    Kind::RateLimit => limits += 1,
+                    Kind::Error => errors += 1,
+                    _ => continue,
+                }
+                first.get_or_insert(line);
+            }
+            if stopped_on_purpose {
+                let parts: Vec<String> = [(timeouts, "timeout"), (errors, "error")]
+                    .iter()
+                    .filter(|(n, _)| *n > 0)
+                    .map(|(n, word)| format!("{n} {word}{}", if *n == 1 { "" } else { "s" }))
+                    .collect();
+                if !parts.is_empty() {
+                    text.push_str(&format!(". Up to then: {}", parts.join(", ")));
+                }
+                return (State::Done, text);
+            }
+            if timeouts + limits + errors > 0 || no_answer || asked.is_some() {
+                let mut parts = Vec::new();
+                for (n, word) in [
+                    (timeouts, "timeout"),
+                    (limits, "rate limit"),
+                    (errors, "error"),
+                ] {
+                    if n > 0 {
+                        parts.push(format!("{n} {word}{}", if n == 1 { "" } else { "s" }));
+                    }
+                }
+                let mut why =
+                    format!("{text}. That looks like a success, but its output says otherwise");
+                if !parts.is_empty() {
+                    why.push_str(&format!(": {} on the way", parts.join(", ")));
+                }
+                if let Some(line) = first {
+                    why.push_str(&format!(" (first: {})", util::fit(line.text.trim(), 100)));
+                }
+                why.push_str(". Some of its work may be missing: check the results.");
+                if no_answer {
+                    why.push_str(ask_note);
+                } else if let Some(question) = &asked {
+                    why.push_str(&format!(
+                        " It asked \"{}\" and, in the background, got no answer: it went on with its default.",
+                        util::fit(question, 80)
+                    ));
+                }
+                return (State::Flawed, why);
+            }
+        }
+        return (State::Done, text);
     }
     if job.last_life.is_none() {
         return (
@@ -1485,7 +1883,49 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
     };
     let five = recent(job, 300);
     let before = recent_between(job, 600, 300);
-    if silence >= threshold {
+    let printed_ago = now - job.last_output.unwrap_or(job.started);
+    if let Some(question) = &job.prompt
+        && silence >= ASK_AFTER
+        && printed_ago >= ASK_AFTER
+    {
+        return (
+            State::Asking,
+            format!(
+                "it asks \"{}\" and waits for an answer. In the background nobody can type one, so it waits for ever: stop it, and run it with the answer given (often --yes or -y).{orphan}",
+                util::fit(question, 80)
+            ),
+        );
+    }
+    let serving =
+        !job.listens.is_empty() || (!sys::sees_network() && looks_like_server(&job.command));
+    let left = job
+        .agent_done
+        .map(|done| format!(" Its subagent finished {} ago.", util::dur(now - done)))
+        .unwrap_or_default();
+    if let Some((until, what)) = &job.sleeping
+        && job.looping.is_none()
+        && now < until + 5
+    {
+        return (
+            State::Quiet,
+            format!(
+                "sleeps on purpose (`{what}`), {} left.{left}{orphan}",
+                util::dur((until - now).max(0))
+            ),
+        );
+    }
+    if silence >= threshold && !serving {
+        if let Some(l) = &job.looping {
+            return (
+                State::Stuck,
+                format!(
+                    "no output for {}: it only runs `{}` again and again ({} times in the last 2 minutes). A wait loop: what it waits for has not happened, and may never.{left}{orphan}",
+                    util::dur(printed_ago),
+                    l.command,
+                    l.times
+                ),
+            );
+        }
         let what = if job.outputs.iter().any(|o| !o.binary) {
             "no output, no processor, no disk"
         } else {
@@ -1503,7 +1943,7 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
         };
         return (
             State::Stuck,
-            format!("{what} for {}.{net}{orphan}", util::dur(silence)),
+            format!("{what} for {}.{net}{left}{orphan}", util::dur(silence)),
         );
     }
     if let Some(limit) = &job.limit {
@@ -1523,6 +1963,25 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
                 ),
             );
         }
+    }
+    if !serving
+        && let Some(done) = job.agent_done
+        && now - done >= LEFT_AFTER
+    {
+        let doing = match &job.looping {
+            Some(l) => format!(
+                " It only runs `{}` again and again: a wait loop.",
+                l.command
+            ),
+            None => String::new(),
+        };
+        return (
+            State::Left,
+            format!(
+                "its subagent finished {} ago, but this still runs, and nobody reads it.{doing} Stop it if nothing needs it.",
+                util::dur(now - done)
+            ),
+        );
     }
     if now - job.first_seen < 300 {
         // Not watched for five minutes yet: its last lines, the ones from
@@ -1597,18 +2056,52 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
         } else {
             "minute".to_string()
         };
-        return (
-            State::Live,
-            format!("printing: {per_minute} lines in the last {span}.{orphan}"),
-        );
+        let text = if per_minute == 0 {
+            "printed a moment ago.".to_string()
+        } else {
+            format!("printing: {per_minute} lines in the last {span}.")
+        };
+        return (State::Live, format!("{text}{orphan}"));
     }
-    if silence <= 30 {
+    // A server ticks over a little all the time: that is not work.
+    if silence <= 30 && !(serving && job.cpu < 10.0) {
         let why = if job.cpu >= 1.0 {
             format!("working without printing: processor {:.0}%.", job.cpu)
         } else {
             "working without printing: reading and writing files.".to_string()
         };
         return (State::Busy, format!("{why}{orphan}"));
+    }
+    if serving {
+        let on = match job.listens.len() {
+            0 => String::new(),
+            1 => format!(" on port {}", job.listens[0]),
+            _ => format!(
+                " on ports {}",
+                job.listens
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        return (
+            State::Serving,
+            format!(
+                "a server{on}, waiting for visitors. Quiet is normal for a server.{left}{orphan}"
+            ),
+        );
+    }
+    if let Some(l) = &job.looping {
+        return (
+            State::Quiet,
+            format!(
+                "waits in a loop: runs `{}` again and again, no output for {}. Called stuck after {}.{left}{orphan}",
+                l.command,
+                util::dur(printed_ago),
+                util::dur(threshold)
+            ),
+        );
     }
     if !remote.is_empty() && silence >= 60 {
         return (
@@ -1630,6 +2123,72 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
             util::dur(threshold)
         ),
     )
+}
+
+/// How long a `sleep` runs: `sleep 300`, `sleep 5m`, `Start-Sleep -Seconds
+/// 300`, `timeout /t 300`. Only pauses of half a minute or more.
+fn sleep_seconds(cmd: &str) -> Option<i64> {
+    static SLEEP: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r#"(?i)^\s*(?:"[^"]*[/\\])?(?:[^"\s]*[/\\])?(?:sleep(?:\.exe)?"?\s+(\d+(?:\.\d+)?)([smhd]?)"#,
+            r"|start-sleep(?:\s+-s(?:econds)?)?\s+(\d+)|timeout(?:\.exe)?\s+/t\s+(\d+))\s*$",
+        ))
+        .expect("valid")
+    });
+    let c = SLEEP.captures(cmd)?;
+    let seconds = if let Some(n) = c.get(1) {
+        let n: f64 = n.as_str().parse().ok()?;
+        let unit = match c.get(2).map(|u| u.as_str().to_ascii_lowercase()).as_deref() {
+            Some("m") => 60.0,
+            Some("h") => 3600.0,
+            Some("d") => 86_400.0,
+            _ => 1.0,
+        };
+        (n * unit) as i64
+    } else {
+        c.get(3).or(c.get(4))?.as_str().parse().ok()?
+    };
+    (seconds >= 30).then_some(seconds)
+}
+
+/// Commands that start a server, for systems where listening ports can't
+/// be seen.
+fn looks_like_server(command: &str) -> bool {
+    let c = command.to_lowercase();
+    [
+        "http.server",
+        "runserver",
+        "uvicorn",
+        "gunicorn",
+        "flask run",
+        "next dev",
+        "next start",
+        "vite",
+        "webpack serve",
+        "webpack-dev-server",
+        "npm run dev",
+        "npm start",
+        "npm run start",
+        "yarn dev",
+        "pnpm dev",
+        "bun dev",
+        "rails s",
+        "rails server",
+        "nodemon",
+        "jupyter",
+        "streamlit run",
+        "hugo server",
+        "jekyll serve",
+        "php -s",
+        "http-server",
+        "live-server",
+        "ng serve",
+        "expo start",
+        "storybook",
+        "compose up",
+    ]
+    .iter()
+    .any(|w| c.contains(w))
 }
 
 /// Sums of the last `secs` seconds.
@@ -1666,6 +2225,18 @@ fn recent_between(job: &Job, from: i64, to: i64) -> Minute {
         }
     }
     sum
+}
+
+/// A command that runs vitals itself, like `vitals watch` or `vitals wait`.
+fn is_vitals(command: &str) -> bool {
+    command
+        .split(['&', ';', '|'])
+        .filter_map(|part| part.split_whitespace().next())
+        .any(|program| {
+            let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+            let name = name.trim_matches('"').to_ascii_lowercase();
+            name == "vitals" || name == "vitals.exe"
+        })
 }
 
 /// The command a detached program most likely came from, and its session.
@@ -1851,6 +2422,8 @@ mod tests {
                 description: "Start q3".into(),
                 at,
                 background: false,
+                answered: false,
+                task: None,
             },
         )
     }
@@ -1921,7 +2494,323 @@ mod tests {
             ghost_since: None,
             stopped_by_limit: false,
             seen_life: false,
+            listens: Vec::new(),
+            agent_done: None,
+            shells_left: 0,
+            prompt: None,
+            looping: None,
+            known_pids: HashSet::new(),
+            spawns: VecDeque::new(),
+            sleeping: None,
+            sleeps_seen: 0,
         }
+    }
+
+    fn line(text: &str) -> OutLine {
+        OutLine {
+            at: 0,
+            kind: classify(text),
+            text: text.into(),
+            source: 0,
+        }
+    }
+
+    fn found(key: &str, origin: Origin, pids: Vec<u32>, now: i64) -> Found {
+        Found {
+            key: key.into(),
+            session: Some("s".into()),
+            agent: "claude-code".into(),
+            origin,
+            title: "Run the job".into(),
+            command: "bash job.sh".into(),
+            root: pids.first().copied(),
+            main_pid: pids.last().copied(),
+            pids,
+            started: now - 5,
+            ended: None,
+            end_note: None,
+            exit_code: None,
+            believed_running: true,
+            believed_at: None,
+            output: None,
+            transcript: None,
+            by_agent: None,
+            orphan: false,
+            ghost_since: None,
+            agent_done: None,
+        }
+    }
+
+    /// `vitals watch` prints other jobs' timeouts: that is no reason to call
+    /// the watch itself a job with timeouts.
+    #[test]
+    fn vitals_own_reports_are_told_apart() {
+        assert!(is_vitals("vitals watch --stuck-after 2m"));
+        assert!(is_vitals("cd /c/x && target/release/vitals.exe wait fetch"));
+        assert!(is_vitals(r#""C:\Users\me\.local\bin\vitals.exe" list"#));
+        assert!(!is_vitals("python vitals_report.py"));
+        assert!(!is_vitals("grep vitals notes.txt"));
+    }
+
+    /// The shell Claude Code starts a task with exits after a few seconds:
+    /// for a look the job runs on its own, then its task takes it over.
+    /// That is the same job going on, not one that ended.
+    #[test]
+    fn a_job_its_task_takes_over_has_not_ended() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut settings = Settings::standard();
+        settings.claude_dir = None;
+        settings.data_dir = dir.path().to_path_buf();
+        let mut monitor = Monitor::new(settings);
+        let now = 1_000_000;
+        monitor.merge(
+            vec![found("pid:50:1", Origin::Detached, vec![50, 51], now)],
+            now,
+        );
+        let task = Origin::Task {
+            id: "b1".into(),
+            kind: TaskKind::Shell,
+        };
+        monitor.merge(vec![found("task:b1", task, vec![50, 51], now + 1)], now + 1);
+        assert_eq!(
+            monitor.jobs.len(),
+            1,
+            "{:?}",
+            monitor.jobs.iter().map(|j| &j.key).collect::<Vec<_>>()
+        );
+        assert_eq!(monitor.jobs[0].key, "task:b1");
+        assert!(monitor.jobs[0].ended.is_none());
+    }
+
+    /// Issue #117681: a loop that only sleeps and checks, for ever. Its
+    /// shell keeps the processor a little busy starting `sleep`, which
+    /// must not count as work.
+    #[test]
+    fn a_wait_loop_is_seen_and_called_stuck() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut settings = Settings::standard();
+        settings.claude_dir = None;
+        settings.data_dir = dir.path().to_path_buf();
+        let mut monitor = Monitor::new(settings);
+        let start = 1_000_000;
+        let mut j = job(start);
+        j.started = start - 1000;
+        j.first_seen = start;
+        monitor.jobs.push(j);
+        for t in 0..200 {
+            let now = start + t;
+            let sleep_pid = 100 + (t / 5) as u32;
+            let mut shell = crate::procs::fake(1, None, "bash", "bash waitloop.sh", start - 1000);
+            shell.cpu = 3.0;
+            let mut sleep = crate::procs::fake(sleep_pid, Some(1), "sleep", "sleep 5", now - t % 5);
+            sleep.io = 40_000;
+            monitor.procs = Procs::from_list(vec![shell, sleep]);
+            monitor.jobs[0].pids = vec![1, sleep_pid];
+            monitor.measure(now);
+        }
+        let now = start + 199;
+        let j = &monitor.jobs[0];
+        let looping = j.looping.clone().expect("a loop is seen");
+        assert_eq!(looping.command, "sleep 5");
+        assert!(looping.times >= 20, "{looping:?}");
+        let (state, why) = verdict(j, now, 60);
+        assert_eq!(state, State::Stuck, "{why}");
+        assert!(why.contains("`sleep 5` again and again"), "{why}");
+        // Before it is stuck, it says it waits in a loop.
+        let (state, why) = verdict(j, now, 3600);
+        assert_eq!(state, State::Quiet, "{why}");
+        assert!(why.starts_with("waits in a loop"), "{why}");
+    }
+
+    #[test]
+    fn a_pause_is_told_from_a_sleep_in_a_loop() {
+        assert_eq!(sleep_seconds("sleep 240"), Some(240));
+        assert_eq!(
+            sleep_seconds(r#""C:\Program Files\Git\usr\bin\sleep.exe" 240"#),
+            Some(240)
+        );
+        assert_eq!(sleep_seconds("/usr/bin/sleep 5m"), Some(300));
+        assert_eq!(sleep_seconds("Start-Sleep -Seconds 120"), Some(120));
+        assert_eq!(sleep_seconds("timeout /t 60"), Some(60));
+        assert_eq!(sleep_seconds("sleep 5"), None);
+        assert_eq!(sleep_seconds("python sleep.py 300"), None);
+        let now = 100_000;
+        let mut j = job(now);
+        j.last_life = Some(now - 1200);
+        j.sleeping = Some((now + 300, "sleep 1800".into()));
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Quiet, "{why}");
+        assert!(why.starts_with("sleeps on purpose"), "{why}");
+        // Once it should have woken up, silence counts again.
+        j.sleeping = Some((now - 60, "sleep 1800".into()));
+        assert_eq!(verdict(&j, now, 600).0, State::Stuck);
+    }
+
+    #[test]
+    fn a_shell_left_by_a_finished_subagent_is_called_out() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.last_life = Some(now);
+        j.agent_done = Some(now - 21 * 3600);
+        j.looping = Some(Loop {
+            command: "sleep 5".into(),
+            times: 24,
+        });
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Left, "{why}");
+        assert!(why.contains("finished 21h 00m ago"), "{why}");
+        assert!(why.contains("wait loop"), "{why}");
+        // Not in its first minute: the subagent may just be wrapping up.
+        j.agent_done = Some(now - 20);
+        assert_ne!(verdict(&j, now, 600).0, State::Left);
+    }
+
+    #[test]
+    fn a_finished_subagent_says_its_shells_still_run() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.origin = Origin::Task {
+            id: "a1".into(),
+            kind: TaskKind::Agent,
+        };
+        j.ended = Some(now - 60);
+        j.end_note = Some("completed".into());
+        j.shells_left = 2;
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Done, "{why}");
+        assert!(why.contains("2 shells it started still run"), "{why}");
+    }
+
+    #[test]
+    fn a_job_waiting_at_a_question_is_asking() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.prompt = Some("Delete them too? [y/N]".into());
+        j.last_life = Some(now - 30);
+        j.last_output = Some(now - 30);
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Asking, "{why}");
+        assert!(why.contains("Delete them too? [y/N]"), "{why}");
+        // Still working after printing it: not waiting.
+        j.last_life = Some(now);
+        assert_ne!(verdict(&j, now, 600).0, State::Asking);
+    }
+
+    #[test]
+    fn a_quiet_server_is_not_stuck() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.listens = vec![8000];
+        j.last_life = Some(now - 5 * 3600);
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Serving, "{why}");
+        assert!(why.contains("port 8000"), "{why}");
+    }
+
+    /// The job says "Done!" and ends with exit code 0, but half its calls
+    /// timed out: what an agent reading the last line misses.
+    #[test]
+    fn done_with_timeouts_on_the_way_is_not_plain_done() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.ended = Some(now - 10);
+        j.exit_code = Some(0);
+        for text in [
+            "item 1: saved",
+            "curl: (28) Connection timed out after 2001 milliseconds",
+            "item 2: skipped",
+            "curl: (28) Connection timed out after 2002 milliseconds",
+            "item 3: skipped",
+            "Done! All items processed.",
+        ] {
+            j.lines.push_back(line(text));
+        }
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Flawed, "{why}");
+        assert!(why.contains("2 timeouts on the way"), "{why}");
+        assert!(why.contains("first: curl: (28)"), "{why}");
+        // A clean run stays plain done.
+        j.lines.clear();
+        j.lines.push_back(line("Done! All items processed."));
+        assert_eq!(verdict(&j, now, 600).0, State::Done);
+    }
+
+    #[test]
+    fn git_giving_up_for_want_of_a_message_is_not_plain_done() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.ended = Some(now - 10);
+        j.exit_code = Some(0);
+        for text in [
+            "committing...",
+            "Aborting commit due to empty commit message.",
+            "committed",
+        ] {
+            j.lines.push_back(line(text));
+        }
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Flawed, "{why}");
+        assert!(why.contains("type an answer"), "{why}");
+    }
+
+    /// A job the agent stopped on purpose is not a warning, whatever it
+    /// printed before.
+    #[test]
+    fn a_job_stopped_on_purpose_is_plain_done() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.ended = Some(now - 10);
+        j.end_note = Some("stopped by the agent".into());
+        for text in [
+            "curl: (28) Connection timed out after 2001 milliseconds",
+            "[killed]",
+        ] {
+            j.lines.push_back(line(text));
+        }
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Done, "{why}");
+        assert!(why.ends_with("Up to then: 1 timeout"), "{why}");
+    }
+
+    /// A yes/no question in the background is answered by nobody, and the
+    /// program goes on with its default.
+    #[test]
+    fn a_question_nobody_answered_is_not_plain_done() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.ended = Some(now - 10);
+        j.exit_code = Some(0);
+        for text in ["found 1,204 old rows", "Delete them too? [y/N] kept them"] {
+            j.lines.push_back(line(text));
+        }
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Flawed, "{why}");
+        assert!(why.contains("got no answer"), "{why}");
+        // "Press any key" is only a pause.
+        j.lines.clear();
+        for text in ["build finished", "Press any key to continue . . . ", "done"] {
+            j.lines.push_back(line(text));
+        }
+        assert_eq!(verdict(&j, now, 600).0, State::Done);
+    }
+
+    #[test]
+    fn a_failed_job_says_its_last_error_and_why() {
+        let now = 100_000;
+        let mut j = job(now);
+        j.ended = Some(now - 10);
+        j.exit_code = Some(1);
+        for text in [
+            "Delete them too? [y/N] Traceback (most recent call last):",
+            "  File \"asks.py\", line 6, in <module>",
+            "EOFError: EOF when reading a line",
+        ] {
+            j.lines.push_back(line(text));
+        }
+        let (state, why) = verdict(&j, now, 600);
+        assert_eq!(state, State::Died, "{why}");
+        assert!(why.contains("Last error: EOFError"), "{why}");
+        assert!(why.contains("type an answer"), "{why}");
     }
 
     #[test]

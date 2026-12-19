@@ -83,6 +83,16 @@ pub struct JobView {
     pub limit: Option<Rule>,
     pub orphan: bool,
     pub ghost_since: Option<i64>,
+    /// Ports it listens on: a server.
+    pub listens: Vec<u16>,
+    /// When the subagent that started it finished.
+    pub agent_done: Option<i64>,
+    /// For a subagent: shells it started that still run.
+    pub shells_left: usize,
+    /// The question it waits at.
+    pub prompt: Option<String>,
+    /// The command it only runs again and again.
+    pub looping: Option<crate::monitor::Loop>,
     pub tree: Vec<ProcRow>,
 }
 
@@ -210,6 +220,11 @@ impl Monitor {
                     limit: job.limit.clone(),
                     orphan: job.orphan,
                     ghost_since: job.ghost_since,
+                    listens: job.listens.clone(),
+                    agent_done: job.agent_done,
+                    shells_left: job.shells_left,
+                    prompt: job.prompt.clone(),
+                    looping: job.looping.clone(),
                     tree,
                 }
             })

@@ -62,6 +62,51 @@ pub fn connections(pids: &HashSet<u32>) -> HashMap<u32, Vec<Conn>> {
     }
 }
 
+/// The ports each program listens on, by program: servers, which may be
+/// quiet for hours and are fine.
+pub fn listening(pids: &HashSet<u32>) -> HashMap<u32, Vec<u16>> {
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    #[cfg(windows)]
+    {
+        windows::listening(pids)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::listening(pids)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        HashMap::new()
+    }
+}
+
+/// Whether `connections` and `listening` work on this system.
+pub fn sees_network() -> bool {
+    cfg!(any(windows, target_os = "linux"))
+}
+
+/// Socket number -> port, for the listening rows of /proc/net/tcp(6).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_listening(text: &str) -> Vec<(u64, u16)> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        // State 0A is LISTEN.
+        if words.len() < 10 || words[3] != "0A" {
+            continue;
+        }
+        let port = words[1]
+            .rsplit_once(':')
+            .and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
+        if let (Some(port), Ok(inode)) = (port, words[9].parse::<u64>()) {
+            out.push((inode, port));
+        }
+    }
+    out
+}
+
 /// Keeps an eye on programs so that, when one ends, its exit code is known.
 /// On Windows that works for any program; elsewhere only the end is seen.
 #[derive(Default)]
@@ -118,5 +163,35 @@ pub fn stop(pid: u32) -> bool {
     {
         let _ = pid;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listening_rows_of_proc_net_tcp_are_read() {
+        let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F40 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 41123 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:8C2A 0100007F:1F40 01 00000000:00000000 00:00000000 00000000  1000        0 41200 1 0000000000000000 20 4 30 10 -1";
+        // Port 0x1F40 = 8000 listens; the second row is a connection.
+        assert_eq!(parse_listening(text), vec![(41123, 8000)]);
+    }
+
+    /// This test program listens on a port, and is seen doing it.
+    #[test]
+    fn a_program_that_listens_is_seen() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = server.local_addr().expect("addr").port();
+        if !sees_network() {
+            return;
+        }
+        let me = std::process::id();
+        let found = listening(&HashSet::from([me]));
+        assert!(
+            found.get(&me).is_some_and(|ports| ports.contains(&port)),
+            "{found:?} should have {port}"
+        );
     }
 }

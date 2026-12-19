@@ -21,12 +21,16 @@ So I wrote Vitals. It finds the AI agents running on your computer and every job
 
 ## What it tells you
 
-- **STUCK**: no output, no processor, no disk for far longer than the job ever rests. It says so after 10 minutes, or later for jobs that normally go quiet for a while. If the job holds a network connection that sends nothing, it tells you that too: most likely a call with no timeout.
+- **STUCK**: no output, no processor, no disk for far longer than the job ever rests. It says so after 10 minutes, or later for jobs that normally go quiet for a while. If the job holds a network connection that sends nothing, it tells you that too: most likely a call with no timeout. A loop that only runs `sleep` and checks again, for ever, is stuck too. A `sleep 300` the agent asked for is not.
+- **ASKING**: it printed a question, like `[y/N]` or `Password:`, and waits for an answer nobody can give in the background.
+- **LEFT**: the subagent that started it has finished, but it still runs and nobody reads it. That's the "waiting on 2 shells" case.
+- **DONE?**: it ended with exit code 0, so it looks fine, but its output had timeouts or errors on the way, or it asked a question nobody answered. The agent reads the last line ("Done!") and reports success. This tells you to check.
 - **TIMEOUT** and **ERRORS**: timeouts or errors keep coming in what it prints.
 - **OVER**: it runs longer than the time limit you gave it. Background jobs have none of their own, so you can give them one.
 - **GHOST**: the agent still counts it as running, but nothing runs it anymore.
+- **SERVING**: a server waiting for visitors, like a dev server. Quiet is normal for a server, so it's never called stuck.
 - **LIVE**, **BUSY**, **WAIT**, **QUIET**: it prints; it works without printing; it waits on the network; it has been quiet, not long enough to worry.
-- **DONE** and **DIED**: it ended, and how.
+- **DONE** and **DIED**: it ended, and how. When it died, the last error is right there.
 
 The jobs that need you are listed on top, worst first. Pick a job to see a chart of its last minute, a bar a minute for the last hours, the programs it runs, its network connections, the files it writes, and its output.
 
@@ -42,6 +46,8 @@ vitals limit "fetch_trades" 2h --stop
                   stop that job when it runs past 2 hours
                   (while the window or `vitals wait` runs)
 vitals wait <job> waits until a job ends or goes bad, then says how
+vitals watch      prints a line each time a job changes, as it happens
+vitals stop <job> stops a job and every program it runs (asks first)
 ```
 
 `vitals wait` is also for the agents themselves: run in the background next to a long job, it wakes the agent when the job ends, hangs or keeps timing out, instead of the agent waiting on it for hours.
@@ -50,6 +56,10 @@ In the window: up/down picks a job, Enter shows its output, `s` stops it (it ask
 
 Vitals only watches. It never stops anything unless you ask it to.
 
+## Tested on real jobs
+
+The [cases](cases) folder has one small script for each thing that goes wrong: the three Claude Code reports above, a job that says "Done!" while half its calls timed out, a question nobody can answer, a crash, and jobs that look stuck but are fine (a server, hard work without output, a watcher that rests, a pause on purpose). I had Claude Code run them all in the background and wrote down what it showed and what Vitals said. Ask your own agent to run them and see for yourself.
+
 ## Install
 
 From source, with Rust installed:
@@ -57,6 +67,8 @@ From source, with Rust installed:
 ```
 cargo install --git https://github.com/waldoodev/Vitals
 ```
+
+Then type `vitals` in any new terminal.
 
 > **This is early.** I build it and test it on Windows. The Linux code is there but I haven't tried it on Linux yet. On macOS it can't see network connections or the files a job writes yet.
 

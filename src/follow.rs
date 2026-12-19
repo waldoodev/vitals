@@ -53,6 +53,20 @@ impl Follow {
         }
     }
 
+    /// The last line, if it has no newline yet: how prompts are printed.
+    pub fn pending_text(&self) -> Option<String> {
+        if self.partial.is_empty() || self.partial.len() > 1000 {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&self.partial);
+        let text = crate::util::strip_ansi(&text);
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    pub fn is_transcript(&self) -> bool {
+        self.transcript
+    }
+
     /// Follows a subagent's transcript, showing what it does step by step.
     pub fn transcript(path: PathBuf) -> Follow {
         Follow {

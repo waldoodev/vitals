@@ -82,6 +82,42 @@ pub fn connections(pids: &HashSet<u32>) -> HashMap<u32, Vec<Conn>> {
     out
 }
 
+/// The ports each program listens on: servers.
+pub fn listening(pids: &HashSet<u32>) -> HashMap<u32, Vec<u16>> {
+    let mut sockets: HashMap<u64, u16> = HashMap::new();
+    for file in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        if let Ok(text) = std::fs::read_to_string(file) {
+            sockets.extend(super::parse_listening(&text));
+        }
+    }
+    let mut out: HashMap<u32, Vec<u16>> = HashMap::new();
+    for pid in pids {
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(target) = std::fs::read_link(entry.path()) else {
+                continue;
+            };
+            let text = target.to_string_lossy();
+            let Some(inode) = text
+                .strip_prefix("socket:[")
+                .and_then(|t| t.strip_suffix(']'))
+                .and_then(|t| t.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if let Some(port) = sockets.get(&inode) {
+                let ports = out.entry(*pid).or_default();
+                if !ports.contains(port) {
+                    ports.push(*port);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn remote(field: &str, v6: bool) -> Option<Conn> {
     let (addr, port) = field.split_once(':')?;
     let port = u16::from_str_radix(port, 16).ok()?;

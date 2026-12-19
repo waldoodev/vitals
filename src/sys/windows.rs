@@ -31,6 +31,7 @@ const AF_INET: u32 = 2;
 const AF_INET6: u32 = 23;
 const TCP_TABLE_OWNER_PID_ALL: u32 = 5;
 const MIB_TCP_STATE_ESTAB: u32 = 5;
+const MIB_TCP_STATE_LISTEN: u32 = 2;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 #[link(name = "kernel32")]
@@ -386,6 +387,62 @@ pub fn connections(pids: &HashSet<u32>) -> HashMap<u32, Vec<Conn>> {
     out
 }
 
+/// Git Bash programs hand Windows their exit code times 256 (exit 1 shows
+/// as 256). Back to the code the program gave.
+fn plain_exit_code(code: i64) -> i64 {
+    if code > 255 && code % 256 == 0 && code / 256 <= 255 {
+        code / 256
+    } else {
+        code
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn git_bash_exit_codes_are_read_back() {
+        assert_eq!(super::plain_exit_code(256), 1);
+        assert_eq!(super::plain_exit_code(512), 2);
+        assert_eq!(super::plain_exit_code(1), 1);
+        assert_eq!(super::plain_exit_code(0), 0);
+        assert_eq!(super::plain_exit_code(-1073741510), -1073741510);
+    }
+}
+
+/// The ports each program listens on: servers.
+pub fn listening(pids: &HashSet<u32>) -> HashMap<u32, Vec<u16>> {
+    let mut out: HashMap<u32, Vec<u16>> = HashMap::new();
+    let mut add = |pid: u32, port: u16| {
+        let ports = out.entry(pid).or_default();
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    };
+    if let Some(buffer) = tcp_table(AF_INET) {
+        let count = buffer[0] as usize;
+        let rows = unsafe { buffer.as_ptr().add(1) } as *const Tcp4Row;
+        let room = (buffer.len() - 1) * 4 / std::mem::size_of::<Tcp4Row>();
+        for i in 0..count.min(room) {
+            let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+            if row.state == MIB_TCP_STATE_LISTEN && pids.contains(&row.pid) {
+                add(row.pid, port(row.local_port));
+            }
+        }
+    }
+    if let Some(buffer) = tcp_table(AF_INET6) {
+        let count = buffer[0] as usize;
+        let rows = unsafe { buffer.as_ptr().add(1) } as *const Tcp6Row;
+        let room = (buffer.len() - 1) * 4 / std::mem::size_of::<Tcp6Row>();
+        for i in 0..count.min(room) {
+            let row = unsafe { std::ptr::read_unaligned(rows.add(i)) };
+            if row.state == MIB_TCP_STATE_LISTEN && pids.contains(&row.pid) {
+                add(row.pid, port(row.local_port));
+            }
+        }
+    }
+    out
+}
+
 /// A handle held on each watched program, to read its exit code when it ends.
 #[derive(Default)]
 pub struct Exits {
@@ -417,7 +474,7 @@ impl Exits {
         }
         unsafe { CloseHandle(handle as Handle) };
         self.held.remove(&pid);
-        let code = i64::from(code as i32);
+        let code = plain_exit_code(i64::from(code as i32));
         self.ended.insert(pid, code);
         Some(code)
     }
