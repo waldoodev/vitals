@@ -29,6 +29,10 @@ pub struct Proc {
     pub cmd: String,
     pub exe: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
+    /// The AI agent that started it, from the mark in its environment.
+    pub mark: Option<crate::agents::Mark>,
+    /// Whether its environment has been read (once is enough).
+    env_read: bool,
     /// When it started, in seconds since 1970.
     pub start: i64,
     /// Percent of one processor core, over the last look.
@@ -38,6 +42,13 @@ pub struct Proc {
     pub memory: u64,
     pub alive: bool,
     pub ended_at: Option<i64>,
+}
+
+impl Proc {
+    /// Whether its environment could be read (for the agent mark).
+    pub fn env_read(&self) -> bool {
+        self.env_read
+    }
 }
 
 pub struct Procs {
@@ -101,7 +112,8 @@ impl Procs {
                 .with_disk_usage()
                 .with_cmd(UpdateKind::OnlyIfNotSet)
                 .with_exe(UpdateKind::OnlyIfNotSet)
-                .with_cwd(UpdateKind::OnlyIfNotSet),
+                .with_cwd(UpdateKind::OnlyIfNotSet)
+                .with_environ(UpdateKind::OnlyIfNotSet),
         );
         let mut seen = HashSet::new();
         for (pid, p) in system.processes() {
@@ -120,6 +132,8 @@ impl Procs {
                 cmd: join_args(p.cmd()),
                 exe: p.exe().map(PathBuf::from),
                 cwd: p.cwd().map(PathBuf::from),
+                mark: None,
+                env_read: false,
                 start,
                 cpu: p.cpu_usage(),
                 io: disk.read_bytes + disk.written_bytes,
@@ -127,17 +141,37 @@ impl Procs {
                 alive: true,
                 ended_at: None,
             };
+            // The agent's mark, read once: an environment that can't be
+            // read yet (or ever: another user's program) is tried again.
+            let read_mark = |proc: &mut Proc| {
+                if !proc.env_read {
+                    let env = p.environ();
+                    if !env.is_empty() {
+                        proc.mark = crate::agents::mark_of(env);
+                        proc.env_read = true;
+                    }
+                }
+            };
             match self.all.get_mut(&pid) {
                 // The same program as before: keep what was worked out.
                 Some(old) if old.alive && (old.start - start).abs() <= 2 => {
                     let parent = old.parent;
-                    *old = Proc { parent, ..fresh };
+                    let mark = old.mark.take();
+                    let env_read = old.env_read;
+                    *old = Proc {
+                        parent,
+                        mark,
+                        env_read,
+                        ..fresh
+                    };
+                    read_mark(old);
                     if old.cmd.is_empty() {
                         old.cmd = old.name.clone();
                     }
                 }
                 _ => {
                     let mut fresh = fresh;
+                    read_mark(&mut fresh);
                     if fresh.cmd.is_empty() {
                         fresh.cmd = fresh.name.clone();
                     }
@@ -425,6 +459,8 @@ pub fn fake(pid: u32, parent: Option<u32>, name: &str, cmd: &str, start: i64) ->
         cmd: cmd.into(),
         exe: None,
         cwd: None,
+        mark: None,
+        env_read: false,
         start,
         cpu: 0.0,
         io: 0,

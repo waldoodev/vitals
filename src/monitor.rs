@@ -1069,6 +1069,9 @@ impl Monitor {
                     && !placed.contains(&p.pid)
                     && !agent_pids.contains(&p.pid)
                     && p.parent.is_none_or(|pp| !self.procs.alive(pp))
+                    // This pass guesses from Claude Code's commands; a
+                    // program marked by another agent is that agent's.
+                    && p.mark.as_ref().is_none_or(|m| m.agent == "claude-code")
             })
             .map(|p| p.pid)
             .collect();
@@ -1117,6 +1120,104 @@ impl Monitor {
                 transcript: None,
                 by_agent: None,
                 orphan: !sessions.iter().any(|s| s.key == *session),
+                ghost_since: None,
+                agent_done: None,
+            });
+        }
+
+        // Programs that carry an AI agent's mark in their environment and
+        // that nothing above placed: started in a way the trees don't show
+        // (`nohup ... &`, `start`, `setsid`), or left behind by an agent
+        // that has quit. Any agent, however it started them.
+        let unplaced_mark = |p: &crate::procs::Proc| {
+            p.alive
+                && p.mark.is_some()
+                && p.pid != me
+                && !placed.contains(&p.pid)
+                && !agent_pids.contains(&p.pid)
+                && agents::agent_of(p).is_none()
+        };
+        let mut marked: Vec<u32> = self
+            .procs
+            .alive_list()
+            .filter(|p| {
+                unplaced_mark(p)
+                    // A moment's grace: Git Bash leaves a task's program
+                    // with a dead parent for a few seconds.
+                    && now - p.start >= 10
+                    && !agents::is_helper(p)
+                    // Only the top of a marked tree.
+                    && p
+                        .parent
+                        .and_then(|pp| self.procs.get(pp))
+                        .is_none_or(|pp| !unplaced_mark(pp))
+            })
+            .map(|p| p.pid)
+            .collect();
+        marked.sort_unstable();
+        for root in marked {
+            if placed.contains(&root) {
+                continue;
+            }
+            // Inside a living agent's tree it belongs to that agent's own
+            // machinery (hooks, tool servers), not to its jobs.
+            if self
+                .procs
+                .ancestors(root)
+                .iter()
+                .any(|a| placed.contains(a) || agent_pids.contains(a))
+            {
+                continue;
+            }
+            let Some(p) = self.procs.get(root).cloned() else {
+                continue;
+            };
+            let Some(mark) = p.mark.clone() else {
+                continue;
+            };
+            let mut pids = vec![root];
+            pids.extend(self.procs.descendants(root));
+            placed.extend(pids.iter().copied());
+            if pids.contains(&me) {
+                continue;
+            }
+            let main = self.main_of(&pids);
+            let inner = util::inner_command(&p.cmd);
+            let shown = match &inner {
+                Some(text) => text.clone(),
+                None if !util::is_shell(&p.name) => p.cmd.clone(),
+                None => main
+                    .and_then(|m| self.procs.get(m))
+                    .map(|m| m.cmd.clone())
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| p.cmd.clone()),
+            };
+            // Its agent's session, where the mark names the agent's program
+            // and that program still runs; else it has none.
+            let session = sessions
+                .iter()
+                .find(|s| mark.agent_pid.is_some() && s.pid == mark.agent_pid)
+                .map(|s| s.key.clone());
+            found.push(Found {
+                key: format!("pid:{}:{}", root, p.start),
+                orphan: session.is_none(),
+                session,
+                agent: mark.agent.into(),
+                origin: Origin::Detached,
+                title: util::short_command(&shown),
+                command: inner.unwrap_or_else(|| p.cmd.clone()),
+                root: Some(root),
+                pids,
+                main_pid: main,
+                started: p.start,
+                ended: None,
+                end_note: None,
+                exit_code: None,
+                believed_running: false,
+                believed_at: None,
+                output: None,
+                transcript: None,
+                by_agent: None,
                 ghost_since: None,
                 agent_done: None,
             });
@@ -1658,6 +1759,10 @@ impl Monitor {
             let (state, why) = verdict(job, now, base_stuck);
             job.state = state;
             job.why = why;
+        }
+        loops_wait_for_work(&mut self.jobs);
+        for job in &mut self.jobs {
+            let state = job.state;
             let worth = state.alarming();
             let before = self.alerted.get(&job.key).copied();
             if worth && before != Some(state) && !self.dismissed.contains(&job.key) {
@@ -1816,6 +1921,41 @@ impl Monitor {
 /// the base, and three times the longest quiet stretch it came back from.
 pub fn stuck_after(job: &Job, base: i64) -> i64 {
     base.max((job.longest_gap * 3).min(4 * 3600))
+}
+
+/// A wait loop waits for something. While another job of its session still
+/// works, that is most likely what it waits for: it is not stuck. Only a
+/// loop with nothing alive to wait for stays STUCK.
+fn loops_wait_for_work(jobs: &mut [Job]) {
+    let working: Vec<(Option<String>, String, String)> = jobs
+        .iter()
+        .filter(|j| {
+            j.ended.is_none()
+                && j.looping.is_none()
+                && matches!(
+                    j.state,
+                    State::Live | State::Busy | State::Wait | State::Quiet
+                )
+        })
+        .map(|j| (j.session.clone(), j.key.clone(), j.title.clone()))
+        .collect();
+    for job in jobs.iter_mut() {
+        if job.state != State::Stuck || job.session.is_none() {
+            continue;
+        }
+        let Some(l) = &job.looping else { continue };
+        if let Some((_, _, title)) = working
+            .iter()
+            .find(|(session, key, _)| *session == job.session && *key != job.key)
+        {
+            job.state = State::Quiet;
+            job.why = format!(
+                "a wait loop (it runs `{}` again and again) while \"{}\" still works: most likely it waits for that.",
+                l.command,
+                util::fit(title, 50)
+            );
+        }
+    }
 }
 
 fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
@@ -2747,6 +2887,54 @@ mod tests {
         assert!(monitor.jobs[0].ended.is_none());
     }
 
+    /// Whatever started it, a program with an agent's mark is that agent's
+    /// job: here one Codex cut loose (`nohup ... &`) before it quit.
+    #[test]
+    fn a_program_with_an_agents_mark_is_its_job_however_it_started() {
+        use crate::agents::Mark;
+        use crate::procs::fake;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut settings = Settings::standard();
+        settings.claude_dir = None;
+        settings.data_dir = dir.path().to_path_buf();
+        let mut monitor = Monitor::new(settings);
+        let now = 1_000_000;
+        let codex = Some(Mark {
+            agent: "codex",
+            agent_pid: None,
+        });
+        // Its parent (pid 9) is gone.
+        let mut sync = fake(20, Some(9), "python", "python sync.py", now - 100);
+        sync.mark = codex.clone();
+        let mut curl = fake(21, Some(20), "curl", "curl -sS http://x", now - 2);
+        curl.mark = codex.clone();
+        let mut fresh = fake(30, Some(9), "python", "python new.py", now - 3);
+        fresh.mark = codex.clone();
+        let mut watcher = fake(
+            40,
+            Some(9),
+            "undone",
+            "undone watch --background",
+            now - 9999,
+        );
+        watcher.mark = codex.clone();
+        let plain = fake(50, Some(9), "python", "python mine.py", now - 100);
+        monitor.procs = Procs::from_list(vec![sync, curl, fresh, watcher, plain]);
+        let found = monitor.discover(now);
+        assert_eq!(
+            found.len(),
+            1,
+            "{:?}",
+            found.iter().map(|f| &f.key).collect::<Vec<_>>()
+        );
+        let job = &found[0];
+        assert_eq!(job.agent, "codex");
+        assert_eq!(job.origin, Origin::Detached);
+        assert_eq!(job.title, "python sync.py");
+        assert!(job.pids.contains(&21), "its own programs come with it");
+        assert!(job.session.is_none() && job.orphan);
+    }
+
     /// Issue #117681: a loop that only sleeps and checks, for ever. Its
     /// shell keeps the processor a little busy starting `sleep`, which
     /// must not count as work.
@@ -2809,6 +2997,48 @@ mod tests {
         // Once it should have woken up, silence counts again.
         j.sleeping = Some((now - 60, "sleep 1800".into()));
         assert_eq!(verdict(&j, now, 600).0, State::Stuck);
+    }
+
+    /// A watcher that waits hours for a job that works is not stuck; one
+    /// that waits for a job that hangs, or for nothing, is.
+    #[test]
+    fn a_wait_loop_is_stuck_only_with_nothing_alive_to_wait_for() {
+        let now = 100_000;
+        let wait_loop = || {
+            let mut lp = job(now);
+            lp.key = "task:loop".into();
+            lp.session = Some("claude:1".into());
+            lp.last_life = Some(now - 3600);
+            lp.looping = Some(Loop {
+                command: "sleep 60".into(),
+                times: 3,
+            });
+            let (state, why) = verdict(&lp, now, 600);
+            assert_eq!(state, State::Stuck, "{why}");
+            lp.state = state;
+            lp.why = why;
+            lp
+        };
+        let work = |state: State, session: &str| {
+            let mut w = job(now);
+            w.key = "task:work".into();
+            w.session = Some(session.into());
+            w.title = "Rule round tr15".into();
+            w.state = state;
+            w
+        };
+        let mut jobs = vec![wait_loop(), work(State::Busy, "claude:1")];
+        loops_wait_for_work(&mut jobs);
+        assert_eq!(jobs[0].state, State::Quiet, "{}", jobs[0].why);
+        assert!(jobs[0].why.contains("Rule round tr15"), "{}", jobs[0].why);
+        // What it waits for hangs too: still stuck.
+        let mut jobs = vec![wait_loop(), work(State::Stuck, "claude:1")];
+        loops_wait_for_work(&mut jobs);
+        assert_eq!(jobs[0].state, State::Stuck);
+        // A job of another session is no reason.
+        let mut jobs = vec![wait_loop(), work(State::Busy, "claude:2")];
+        loops_wait_for_work(&mut jobs);
+        assert_eq!(jobs[0].state, State::Stuck);
     }
 
     #[test]

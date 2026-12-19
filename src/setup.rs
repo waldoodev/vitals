@@ -171,10 +171,10 @@ pub fn wake_text(id: &str, job: &crate::monitor::Job) -> String {
     use crate::monitor::State;
     let what = match job.state {
         State::Stuck if job.looping.is_some() => {
-            "It waits in a loop for something that has not happened, so it will most likely never end. Stop it (TaskStop), and check what it waits for before you wait again."
+            "It waits in a loop, and nothing it could be waiting for still works. Check what it waits for: if that has ended or hangs, stop the loop (TaskStop) and deal with that first."
         }
         State::Stuck => {
-            "It shows no sign of life, so it will most likely never end. Stop it (TaskStop) and fix the cause: most often a call with no timeout."
+            "Look at its last output. If it should be making progress, it most likely hangs (often a call with no timeout): stop it (TaskStop) and fix that. If it waits on purpose (a long sleep, a rate limit, another job), leave it."
         }
         State::Asking => {
             "It waits for an answer nobody can type. Stop it and run it again without the question (--yes, -y, --non-interactive, CI=1)."

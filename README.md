@@ -91,6 +91,8 @@ Which agents, and how far I got with each:
 | Kimi Code, Gemini CLI, Cursor, Copilot CLI, OpenCode, Goose | the skills (their docs say they read `~/.agents/skills`) | not yet |
 | Qwen Code | the skills, in `~/.qwen/skills` | not yet |
 
+Vitals sees the jobs of all of them, with or without the skills. Every agent leaves a mark in the environment of what it starts (Claude Code `CLAUDECODE`, Codex `CODEX_THREAD_ID`, Antigravity `ANTIGRAVITY_AGENT`), and the mark stays with the job however it was started: `nohup … &`, `Start-Process`, `start`, or after the agent has quit. I tried it with Codex: it started a job with `Start-Process` and quit, and Vitals still listed the job as Codex's, under "jobs whose agent has gone".
+
 Only Claude Code can be woken later by a hook, so it's the only one Vitals can call when a job goes bad. The others call Vitals themselves through the skills. An agent that runs its commands on someone else's computer (Grok Bot's cloud computer, cloud agents) can't be seen from yours.
 
 I tried it with two Claude agents and the same job, one that hangs halfway. The one that checked on it the usual way needed 17 turns and 3m 45s to see it hung and stop it. The one with `vitals wait` needed 4 turns and 2m 26s, and got the reason with it: "STUCK: no output, no processor, no disk for 2m 00s". Every turn sends the whole conversation to the model again, so fewer turns cost less.

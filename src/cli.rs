@@ -150,6 +150,10 @@ enum Command {
         /// The agent: claude-code.
         agent: String,
     },
+    /// What vitals sees of one program: its parent, its command, the agent
+    /// mark in its environment. For "why is my job not shown?".
+    #[command(hide = true, name = "why-not")]
+    WhyNot { pid: u32 },
     /// A pretend job, for trying vitals out.
     #[command(hide = true)]
     FakeJob {
@@ -186,6 +190,7 @@ pub fn run() -> i32 {
         }) => wait(settings, &job, &until, timeout.as_deref()),
         Some(Command::Status { job, json }) => status(settings, &job, json),
         Some(Command::Hook { agent }) => hook(settings, &agent),
+        Some(Command::WhyNot { pid }) => why_not(settings, pid),
         Some(Command::Setup { undo, print }) => setup(undo, print),
         Some(Command::Watch {
             only,
@@ -343,8 +348,9 @@ fn list(settings: Settings, json: bool) -> i32 {
         })
         .collect();
     if !loose.is_empty() {
-        println!("jobs whose agent has gone");
+        println!("jobs whose agent has gone (or that broke away from it)");
         for j in loose {
+            println!("  {}:", j.agent);
             print_job(j);
         }
     }
@@ -595,10 +601,40 @@ fn hook(mut settings: Settings, agent: &str) -> i32 {
             eprintln!("{}", crate::setup::wake_text(&id, job));
             return 2;
         }
-        // Gentler than the window: one look every two seconds.
-        std::thread::sleep(Duration::from_secs(2));
+        // Gentler than the window: one look every five seconds (a look
+        // costs 20 to 40 ms, and one runs for each background job).
+        std::thread::sleep(Duration::from_secs(5));
         monitor.tick();
     }
+}
+
+/// What vitals sees of one program, and which job it is in.
+fn why_not(settings: Settings, pid: u32) -> i32 {
+    let monitor = look_twice(settings);
+    let Some(p) = monitor.procs.get(pid) else {
+        println!("vitals: no program {pid} (it may have ended).");
+        return 3;
+    };
+    println!("program {pid}: {}", p.name);
+    println!("command: {}", p.cmd);
+    match p.parent {
+        Some(parent) => println!("parent: {parent}"),
+        None => println!("parent: none that still runs"),
+    }
+    let mark = match &p.mark {
+        Some(m) => match m.agent_pid {
+            Some(a) => format!("{} (its program: {a})", m.agent),
+            None => m.agent.to_string(),
+        },
+        None if p.env_read() => "none".to_string(),
+        None => "its environment could not be read".to_string(),
+    };
+    println!("started by an AI agent: {mark}");
+    match monitor.jobs.iter().find(|j| j.pids.contains(&pid)) {
+        Some(j) => println!("in job {} ({}): {}", j.key, j.state.tag(), j.title),
+        None => println!("in no job"),
+    }
+    0
 }
 
 /// Tells the agents about vitals, or takes it back.
