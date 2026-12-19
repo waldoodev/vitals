@@ -79,7 +79,19 @@ Vitals also comes with four [skills](skills), for Claude Code, Codex and any age
 - **vitals-fix**: what to do when a job is STUCK, ASKING, TIMEOUT, LEFT, GHOST, CHECK or DIED.
 - **vitals-install**: how to install, update or remove Vitals.
 
-`vitals setup` puts them where Claude Code (`~/.claude/skills`) and Codex (`~/.agents/skills`) look, and the hook into `~/.claude/settings.json` (next to whatever is there; a copy of the file as it was is kept). `vitals setup --undo` takes it all out. A skill costs the agent one line until it's needed.
+`vitals setup` puts them in `~/.claude/skills` and in `~/.agents/skills`, the folder most other agents share, and the hook into `~/.claude/settings.json` (next to whatever is there; a copy of the file as it was is kept). `vitals setup --undo` takes it all out. A skill costs the agent one line until it's needed.
+
+Which agents, and how far I got with each:
+
+| Agent | What it gets | Tried |
+|---|---|---|
+| Claude Code | the hook and the skills | yes: woken on a job stuck in a wait loop and on one asking "Delete them too? [y/N]", stopped both |
+| Codex | the skills | yes: found its job with `vitals list`, waited on it with `vitals wait`, got DONE |
+| Antigravity (`agy`) | the skills | yes: ran `vitals wait slow-sync.sh` by itself, got DONE with the exit code |
+| Kimi Code, Gemini CLI, Cursor, Copilot CLI, OpenCode, Goose | the skills (their docs say they read `~/.agents/skills`) | not yet |
+| Qwen Code | the skills, in `~/.qwen/skills` | not yet |
+
+Only Claude Code can be woken later by a hook, so it's the only one Vitals can call when a job goes bad. The others call Vitals themselves through the skills. An agent that runs its commands on someone else's computer (Grok Bot's cloud computer, cloud agents) can't be seen from yours.
 
 I tried it with two Claude agents and the same job, one that hangs halfway. The one that checked on it the usual way needed 17 turns and 3m 45s to see it hung and stop it. The one with `vitals wait` needed 4 turns and 2m 26s, and got the reason with it: "STUCK: no output, no processor, no disk for 2m 00s". Every turn sends the whole conversation to the model again, so fewer turns cost less.
 

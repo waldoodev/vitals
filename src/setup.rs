@@ -31,13 +31,39 @@ const START: &str = "<!-- vitals: start -->";
 const END: &str = "<!-- vitals: end -->";
 
 /// Where each installed agent reads its skills.
-pub fn places(home: &Path) -> Vec<(&'static str, PathBuf)> {
+pub fn places(home: &Path) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     if home.join(".claude").is_dir() {
-        out.push(("Claude Code", home.join(".claude").join("skills")));
+        out.push((
+            "Claude Code".to_string(),
+            home.join(".claude").join("skills"),
+        ));
     }
-    if home.join(".codex").is_dir() || home.join(".agents").is_dir() {
-        out.push(("Codex", home.join(".agents").join("skills")));
+    // One shared folder, read by all of these (their docs, December 2026).
+    let shared: Vec<&str> = [
+        (".codex", "Codex"),
+        (".kimi-code", "Kimi Code"),
+        (".kimi", "Kimi"),
+        (".gemini", "Gemini and Antigravity"),
+        (".cursor", "Cursor"),
+        (".copilot", "Copilot"),
+        (".config/opencode", "OpenCode"),
+        (".config/goose", "Goose"),
+    ]
+    .into_iter()
+    .filter(|(dir, _)| home.join(dir).is_dir())
+    .map(|(_, name)| name)
+    .collect();
+    if !shared.is_empty() || home.join(".agents").is_dir() {
+        let name = if shared.is_empty() {
+            "Agents that read ~/.agents".to_string()
+        } else {
+            shared.join(", ")
+        };
+        out.push((name, home.join(".agents").join("skills")));
+    }
+    if home.join(".qwen").is_dir() {
+        out.push(("Qwen Code".to_string(), home.join(".qwen").join("skills")));
     }
     out
 }
@@ -403,6 +429,31 @@ mod tests {
             std::fs::read_to_string(&agents).unwrap(),
             "# Mine\n\nKeep this.\n"
         );
+    }
+
+    #[test]
+    fn the_shared_folder_names_every_agent_that_reads_it() {
+        let home = tempfile::tempdir().expect("temp dir");
+        for dir in [".codex", ".kimi-code", ".gemini", ".qwen"] {
+            std::fs::create_dir_all(home.path().join(dir)).unwrap();
+        }
+        let said = apply(home.path(), false);
+        assert!(
+            said.iter()
+                .any(|s| s.starts_with("Codex, Kimi Code, Gemini and Antigravity: added")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter().any(|s| s.starts_with("Qwen Code: added")),
+            "{said:?}"
+        );
+        assert!(
+            home.path()
+                .join(".qwen/skills/vitals-wait/SKILL.md")
+                .exists()
+        );
+        // One copy in the shared folder, not one per agent.
+        assert_eq!(said.len(), 2, "{said:?}");
     }
 
     /// The hook goes next to the user's own settings and hooks (Undone's

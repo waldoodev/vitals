@@ -147,6 +147,93 @@ pub fn is_shell(name: &str) -> bool {
     )
 }
 
+/// What a shell line runs: `powershell -NoProfile -Command "x"`, `bash -lc 'x'`
+/// and `cmd /c x` give `x`. Codex and Antigravity put a step that sets the
+/// output to UTF-8 before each command; that step is left out, and so is
+/// PowerShell's `&` in front of a program. None when it is no such line.
+pub fn inner_command(cmd: &str) -> Option<String> {
+    let mut text = cmd.trim().to_string();
+    let mut found = false;
+    for _ in 0..3 {
+        let Some(body) = shell_body(&text) else { break };
+        let body = match body.find("catch {}") {
+            Some(end) if body.starts_with("try {") && body.contains("OutputEncoding") => {
+                body[end + "catch {}".len()..].trim_start_matches([';', ' ', '\r', '\n'])
+            }
+            _ => body.as_str(),
+        };
+        let body = body.strip_prefix("& ").unwrap_or(body).trim();
+        if body.is_empty() {
+            break;
+        }
+        text = body.to_string();
+        found = true;
+    }
+    found.then_some(text)
+}
+
+/// The text after a shell's run-this flag, read from the raw line so quotes
+/// inside it stay as they were: `"C:\Program Files\Git\bin\bash.exe" -c 'x'`.
+fn shell_body(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    let mut first = true;
+    let mut previous = String::new();
+    while i < b.len() {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        if i < b.len() && b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += 1;
+            }
+            i = (i + 1).min(b.len());
+        } else {
+            while i < b.len() && !b[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        let word = text[start..i].trim_matches('"').to_ascii_lowercase();
+        if first {
+            if !is_shell(base_name(&word)) {
+                return None;
+            }
+            first = false;
+            continue;
+        }
+        if matches!(
+            word.as_str(),
+            "-c" | "-lc" | "-ic" | "/c" | "-command" | "-cmd"
+        ) {
+            return Some(unquote(text[i..].trim()));
+        }
+        // Options before the flag, and the values of the few that take one.
+        let value = matches!(
+            previous.as_str(),
+            "-executionpolicy" | "-ep" | "-windowstyle" | "-outputformat" | "-inputformat"
+        );
+        if !(word.starts_with('-') || word.starts_with('/') || value) {
+            return None;
+        }
+        previous = word;
+    }
+    None
+}
+
+/// One layer of quotes taken off: `"a \"b\""` gives `a "b"`, `'a b'` gives `a b`.
+fn unquote(text: &str) -> String {
+    let t = text.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        return t[1..t.len() - 1].replace("\\\"", "\"").trim().to_string();
+    }
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return t[1..t.len() - 1].trim().to_string();
+    }
+    t.to_string()
+}
+
 /// A long command line made readable: the last step of a chain, with every
 /// path cut to its file name. `cd /d/x && /d/venv/python.exe -u a/b/run.py q3`
 /// becomes `python -u run.py q3`.
@@ -262,5 +349,38 @@ mod tests {
     fn text_is_cut_with_dots() {
         assert_eq!(fit("abcdef", 6), "abcdef");
         assert_eq!(fit("abcdefg", 6), "abc...");
+    }
+
+    #[test]
+    fn a_shell_line_gives_what_it_runs() {
+        // The line Codex's sandbox runs on Windows, as read on this computer.
+        let codex = "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -Command \"try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\nbash ./slow-sync.sh\"";
+        assert_eq!(inner_command(codex).as_deref(), Some("bash ./slow-sync.sh"));
+        let nested = "powershell.exe -NoProfile -Command \"try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\nbash -c 'sleep 70; echo hi'\"";
+        assert_eq!(inner_command(nested).as_deref(), Some("sleep 70; echo hi"));
+        assert_eq!(
+            inner_command("/bin/zsh -lc 'npm test'").as_deref(),
+            Some("npm test")
+        );
+        assert_eq!(
+            inner_command("cmd.exe /c build.bat").as_deref(),
+            Some("build.bat")
+        );
+        assert_eq!(inner_command("python run.py"), None);
+        assert_eq!(inner_command("bash ./x.sh"), None);
+        assert_eq!(inner_command("bash ./x.sh -c y"), None);
+        // Antigravity's line, as read on this computer.
+        let agy = "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.exe -Command \"try { $OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = $OutputEncoding } catch {}; & \\\"C:\\Program Files\\Git\\bin\\bash.exe\\\" ./slow-sync.sh\"";
+        let inner = inner_command(agy).unwrap();
+        assert_eq!(
+            inner,
+            "\"C:\\Program Files\\Git\\bin\\bash.exe\" ./slow-sync.sh"
+        );
+        assert_eq!(short_command(&inner), "bash slow-sync.sh");
+        let with_options =
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"npm test\"";
+        assert_eq!(inner_command(with_options).as_deref(), Some("npm test"));
+        let quoted_shell = "\"C:\\Program Files\\Git\\bin\\bash.exe\" -lc 'make all'";
+        assert_eq!(inner_command(quoted_shell).as_deref(), Some("make all"));
     }
 }

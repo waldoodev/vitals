@@ -615,7 +615,7 @@ fn setup(undo: bool, print: bool) -> i32 {
     };
     let said = crate::setup::apply(&home, undo);
     if said.is_empty() {
-        println!("No AI agent found here (no ~/.claude, ~/.codex or ~/.agents folder).");
+        println!("No AI agent found here (no ~/.claude, ~/.agents or other agent folder).");
         return 0;
     }
     for line in said {
@@ -623,7 +623,7 @@ fn setup(undo: bool, print: bool) -> i32 {
     }
     if !undo {
         println!(
-            "Claude Code sees new skills at once; restart Codex. `vitals setup --undo` takes them out."
+            "Claude Code sees new skills at once; restart the others. `vitals setup --undo` takes them out."
         );
     }
     0

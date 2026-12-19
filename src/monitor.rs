@@ -1005,10 +1005,28 @@ impl Monitor {
                     continue;
                 }
                 let main = self.main_of(&pids);
-                let shown = main
-                    .and_then(|m| self.procs.get(m))
-                    .map(|m| m.cmd.clone())
-                    .unwrap_or_else(|| c.cmd.clone());
+                // Agents run a command through a shell line
+                // (`powershell -Command "..."`): the job is named after what
+                // that line runs, not after whichever program runs right now.
+                // Codex puts that line in a sandbox runner, as another user
+                // whose programs often can't be read.
+                let inner = if agents::is_sandbox_runner(&c.name) {
+                    pids.iter()
+                        .skip(1)
+                        .filter_map(|p| self.procs.get(*p))
+                        .find_map(|p| util::inner_command(&p.cmd))
+                } else {
+                    util::inner_command(&c.cmd)
+                };
+                let shown = match &inner {
+                    Some(text) => text.clone(),
+                    None => main
+                        .filter(|m| *m != child)
+                        .and_then(|m| self.procs.get(m))
+                        .map(|m| m.cmd.clone())
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| c.cmd.clone()),
+                };
                 if now - c.start < 3 {
                     continue;
                 }
@@ -1018,7 +1036,7 @@ impl Monitor {
                     agent: name.into(),
                     origin: Origin::Child,
                     title: util::short_command(&shown),
-                    command: c.cmd.clone(),
+                    command: inner.unwrap_or_else(|| c.cmd.clone()),
                     root: Some(child),
                     pids,
                     main_pid: main,
@@ -1973,6 +1991,11 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
         if !known && !foreground {
             return (State::Ended, text);
         }
+        if job.outputs.is_empty() && job.lines.is_empty() && !foreground {
+            // Another agent's job: its output goes to the agent, not to a
+            // file vitals can read, so timeouts on the way are not seen.
+            text.push_str(". Vitals can't see this job's output, so it can't tell whether it printed errors or timeouts on the way: look at the output before you call it a full success");
+        }
         return (State::Done, text);
     }
     if job.last_life.is_none() {
@@ -2478,6 +2501,18 @@ fn worth_following(path: &Path) -> bool {
         "/proc/",
         "/sys/",
         "/dev/",
+        // Virus scanners that load into every program (Malwarebytes into
+        // each PowerShell) and keep their own log open in it.
+        "/malwarebytes/",
+        "/windows defender/",
+        "/avast software/",
+        "/avg/",
+        "/eset/",
+        "/kaspersky lab/",
+        "/bitdefender/",
+        "/mcafee/",
+        "/norton/",
+        "/sophos/",
     ];
     if skip_parts.iter().any(|p| text.contains(p)) {
         return false;
@@ -2521,6 +2556,23 @@ fn rank_file(path: &Path) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Malwarebytes keeps its log open in every PowerShell: on this computer
+    /// it was the only "output" vitals found for an Antigravity job.
+    #[test]
+    fn a_virus_scanner_log_is_not_a_jobs_output() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let scanner = dir
+            .path()
+            .join("AppData/Local/Malwarebytes/Logs/MBAMSI.alt18.log");
+        let own = dir.path().join("work/run.log");
+        for file in [&scanner, &own] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "x").unwrap();
+        }
+        assert!(!worth_following(&scanner));
+        assert!(worth_following(&own));
+    }
 
     fn command(text: &str, at: i64) -> (String, claude::Command) {
         (

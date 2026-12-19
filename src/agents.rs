@@ -30,6 +30,12 @@ pub const SPECS: &[Spec] = &[
         markers: &["@google/gemini-cli", "gemini-cli"],
     },
     Spec {
+        // Google Antigravity's command line (the editor itself is not one).
+        name: "antigravity",
+        programs: &["agy"],
+        markers: &[],
+    },
+    Spec {
         name: "cursor-agent",
         programs: &["cursor-agent"],
         markers: &["cursor-agent"],
@@ -111,6 +117,16 @@ pub fn is_helper(proc: &Proc) -> bool {
         return true;
     }
     is_helper_line(&proc.cmd.to_ascii_lowercase().replace('\\', "/"))
+}
+
+/// A program an agent starts its commands in to keep them in a sandbox
+/// (Codex on Windows, Mac and Linux): the job is what runs inside it.
+pub fn is_sandbox_runner(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    let n = n.strip_suffix(".exe").unwrap_or(&n);
+    n.starts_with("codex-command-runner")
+        || n.starts_with("codex-linux-sandbox")
+        || n == "sandbox-exec"
 }
 
 /// `cmd` in lower case, with forward slashes.

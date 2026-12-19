@@ -19,7 +19,7 @@ On Windows a new terminal finds `vitals` by itself; in the terminal the installe
 
 ## Set it up
 
-`vitals setup` gives Claude Code and Codex the Vitals skills, and Claude Code a hook (in `~/.claude/settings.json`) that wakes it when a background job hangs, asks for input, keeps timing out or runs over its limit. It changes what the user's agents read and do, so ask the user first. `vitals setup --print` shows the skills. Codex needs a restart to see new skills.
+`vitals setup` gives the Vitals skills to Claude Code and to the agents that read `~/.agents/skills` (Codex, Antigravity, Kimi Code, Gemini CLI, Cursor and others), and Claude Code a hook (in `~/.claude/settings.json`) that wakes it when a background job hangs, asks for input, keeps timing out or runs over its limit. It changes what the user's agents read and do, so ask the user first. `vitals setup --print` shows the skills. Agents other than Claude Code need a restart to see new skills.
 
 Then make sure it works: `vitals list` shows every agent and job on this computer.
 
