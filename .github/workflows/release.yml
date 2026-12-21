@@ -10,6 +10,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Optional existing tag to rebuild with the current runner matrix
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -21,20 +26,27 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: .exe }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, exe: .exe }
           # Both Mac programs are built on an Intel Mac: Apple-chip machines
           # are often not to be had, and a release must not wait for one. The
           # Apple-chip program is run where it belongs by the job `apple-chip`.
           - { os: macos-15-intel, target: aarch64-apple-darwin, exe: "" }
           - { os: macos-15-intel, target: x86_64-apple-darwin, exe: "" }
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, exe: "" }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, exe: "" }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.source_tag && format('refs/tags/{0}', inputs.source_tag) || github.sha }}
+          persist-credentials: false
       - name: The tag is the version in Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/')
+        if: github.ref_type == 'tag' || inputs.source_tag
         shell: bash
-        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+        env:
+          TAG: ${{ inputs.source_tag || github.ref_name }}
+        run: grep -Fxq "version = \"${TAG#v}\"" Cargo.toml
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -48,6 +60,7 @@ jobs:
       - name: Build
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked --target ${{ matrix.target }}
       # The files carry no version in their names, so the newest release
       # always has the same addresses (releases/latest/download/...), and
@@ -102,7 +115,7 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -115,8 +128,8 @@ jobs:
       - name: Checksums
         run: |
           cd dist
-          sha256sum vitals-{aarch64-apple-darwin,x86_64-apple-darwin,x86_64-unknown-linux-musl}.tar.gz \
-            vitals-x86_64-pc-windows-msvc.zip > SHA256SUMS.txt
+          sha256sum vitals-{aarch64,x86_64}-{apple-darwin,unknown-linux-musl}.tar.gz \
+            vitals-{aarch64,x86_64}-pc-windows-msvc.zip > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
       - name: Draft release (published only by hand)
         env:
