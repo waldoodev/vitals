@@ -284,10 +284,23 @@ pub fn run() -> i32 {
                 println!("{}", serde_json::json!(r))
             } else {
                 println!(
-                    "{} log lines · {} tokens × {checks} reads · one status {} tokens ({})",
-                    sample.lines, sample.log_tokens, sample.status_tokens, r.encoding
+                    "{} log line{} · {} tokens per read · one status {} tokens ({})",
+                    sample.lines,
+                    if sample.lines == 1 { "" } else { "s" },
+                    sample.log_tokens,
+                    sample.status_tokens,
+                    r.encoding
                 );
-                println!("{} · {} fewer polls", r.description(), r.fewer_polls);
+                if checks == 1 {
+                    println!("One log read vs one status · {}", r.description());
+                } else {
+                    println!(
+                        "{checks} log reads vs one status · {} · {} fewer poll{}",
+                        r.description(),
+                        r.fewer_polls,
+                        if r.fewer_polls == 1 { "" } else { "s" }
+                    );
+                }
                 if let Some(cost) = r.cost() {
                     println!("{cost}")
                 }

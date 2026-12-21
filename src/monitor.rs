@@ -2984,6 +2984,31 @@ mod tests {
     }
 
     #[test]
+    fn only_a_fresh_declaration_can_postpone_a_warning() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = test_monitor(dir.path());
+        let now = util::now();
+        let path = dir.path().join("poll.log");
+        let mut out = std::fs::File::create(&path).unwrap();
+        writeln!(out, "next check in 12 hours").unwrap();
+        let mut j = job(now);
+        j.outputs.push(Follow::new(path));
+        m.jobs.push(j);
+        m.measure(now);
+        assert_eq!(m.jobs[0].next_check, None);
+        writeln!(out, "next check in 1 hour").unwrap();
+        m.measure(now + 1);
+        assert_eq!(m.jobs[0].next_check, Some(now + 3601));
+        assert_eq!(verdict(&m.jobs[0], now + 1800, 600).0, State::Quiet);
+        assert_eq!(verdict(&m.jobs[0], now + 3901, 600).0, State::Stuck);
+        writeln!(out, "processed 74/200").unwrap();
+        m.measure(now + 3902);
+        assert_eq!(m.jobs[0].next_check, None);
+        assert_eq!(m.jobs[0].progress.as_ref().unwrap().percent, 37);
+    }
+
+    #[test]
     fn terminal_errors_count_even_after_scrolling_or_exit() {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();

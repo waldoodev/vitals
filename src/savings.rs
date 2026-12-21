@@ -62,6 +62,7 @@ impl Sample {
     }
 
     pub fn compare(&self, reads: usize, usd_per_million: Option<f64>) -> Comparison {
+        let reads = reads.clamp(1, 10_000);
         let total = self.log_tokens as i64 * reads as i64;
         let difference = total - self.status_tokens as i64;
         Comparison {
@@ -70,7 +71,7 @@ impl Sample {
             reads,
             difference,
             fewer_polls: reads - 1,
-            percent: 100.0 * difference as f64 / total as f64,
+            percent: 100.0 * difference as f64 / total.max(1) as f64,
             usd_per_million,
             projected_usd: usd_per_million.map(|price| difference as f64 / 1_000_000.0 * price),
             basis: "Scenario only. Repeated reads of this same log sample vs one compact status. Input text only. Excludes tools, history, replies and caching.",
@@ -93,14 +94,18 @@ pub struct Comparison {
 
 impl Comparison {
     pub fn description(&self) -> String {
+        if self.difference == 0 {
+            return "Same input token count".into();
+        }
         let direction = if self.difference >= 0 {
             "fewer"
         } else {
             "more"
         };
         format!(
-            "{} {direction} input tokens ({:.1}%)",
+            "{} {direction} input token{} ({:.1}%)",
             self.difference.abs(),
+            if self.difference.abs() == 1 { "" } else { "s" },
             self.percent.abs()
         )
     }
@@ -108,7 +113,10 @@ impl Comparison {
         self.projected_usd
             .zip(self.usd_per_million)
             .map(|(usd, price)| {
-                let direction = if usd >= 0.0 { "less" } else { "more" };
+                if usd == 0.0 {
+                    return "No projected cost difference".into();
+                }
+                let direction = if usd > 0.0 { "less" } else { "more" };
                 format!("~${:.6} {direction} at ${price}/M input tokens", usd.abs())
             })
     }
