@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Makes the download for one system the way a release holds it, and the way
 # install.sh and install.ps1 expect it: vitals-<target>.zip (Windows) or
-# vitals-<target>.tar.gz, with the program, the README, the license and the
-# skills in a folder of the same name. Run from the top of the repository.
+# vitals-<target>.tar.gz, with the program, docs, license and skills in
+# a folder of the same name. Run from the top of the repository.
 #
 #   .github/package.sh <target> <program file> <folder for the download>
 set -eu
@@ -14,8 +14,9 @@ name="vitals-$target"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-mkdir "$work/$name"
+mkdir -p "$work/$name/docs"
 cp README.md LICENSE "$program" "$work/$name/"
+cp docs/guide.md docs/logo.svg docs/sessions.png docs/*.gif "$work/$name/docs/"
 cp -r skills "$work/$name/"
 case "$program" in
     *.exe) (cd "$work" && 7z a "$out/$name.zip" "$name" > /dev/null) ;;

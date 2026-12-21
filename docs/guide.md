@@ -1,6 +1,6 @@
 # Vitals field guide
 
-[Back to the dashboard](../README.md) · [Examples](../cases) · [Agent skills](../skills)
+[Back to the dashboard](../README.md) · [Examples](https://github.com/waldoodev/vitals/tree/main/cases) · [Agent skills](../skills)
 
 ## Choose a job
 

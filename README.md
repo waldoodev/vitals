@@ -10,11 +10,12 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/waldoodev/vitals/releases/latest">Download</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#when-a-job-goes-quiet">Quiet jobs</a> ·
   <a href="#token-savings">Token savings</a> ·
   <a href="docs/guide.md">Field guide</a> ·
-  <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="https://github.com/waldoodev/vitals/blob/main/CONTRIBUTING.md">Contribute</a>
 </p>
 
 ![Vitals groups running jobs by session, shows live activity and opens a ping preview for a selected job](docs/demo.gif)
@@ -27,16 +28,34 @@ I built Vitals after a long Python job kept timing out while my agent said it wa
 
 ## Quick start
 
-With [Rust](https://rustup.rs/) and Git installed, run these commands from a terminal with access to the repository.
+[Download the latest release](https://github.com/waldoodev/vitals/releases/latest) and extract the archive, or use an installer below. Both installers check the download against the release's SHA-256 checksums. Run the same command again to update.
 
-```sh
-git clone https://github.com/waldoodev/vitals.git
-cd vitals
-cargo install --path . --locked
-vitals demo
+**Windows x64** · [Review the PowerShell installer](https://github.com/waldoodev/vitals/blob/main/install.ps1)
+
+```powershell
+irm https://raw.githubusercontent.com/waldoodev/vitals/main/install.ps1 | iex
 ```
 
-The demo uses simulated sessions. It never sends a ping or stops a program. Press **Q** to exit, then run `vitals` to see your own jobs. No agent setup is required to open the dashboard.
+**macOS (Apple silicon or Intel) and Linux x64** · [Review the shell installer](https://github.com/waldoodev/vitals/blob/main/install.sh)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/waldoodev/vitals/main/install.sh | sh
+```
+
+Run `vitals demo` to try the controls with simulated sessions. The demo never sends a ping or stops a program. Press **Q** to exit, then run `vitals` on the machine running your jobs. No agent setup is required to open the dashboard.
+
+<details>
+<summary>Build from source with Rust and Git</summary>
+
+Install [Rust](https://rustup.rs/) and run
+
+```sh
+cargo install --git https://github.com/waldoodev/vitals --locked
+```
+
+</details>
+
+### Keyboard shortcuts
 
 | Key | Action |
 | --- | --- |
