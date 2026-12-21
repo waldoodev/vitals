@@ -196,6 +196,33 @@ pub struct Task {
     pub by_agent: Option<String>,
 }
 
+impl Task {
+    /// A parent transcript may only have a notification, while the subagent
+    /// has the command and start time. Preserve the earliest start and the
+    /// first known outcome regardless of which transcript was polled first.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.started = self.started.min(other.started);
+        self.believed_running_at = self.believed_running_at.max(other.believed_running_at);
+        if self.ended.is_none() && other.ended.is_some() {
+            self.ended = other.ended;
+            self.end_status.clone_from(&other.end_status);
+            self.exit_code = other.exit_code;
+        }
+        if self.command.is_empty() {
+            self.command.clone_from(&other.command);
+        }
+        if self.title.is_empty() {
+            self.title.clone_from(&other.title);
+        }
+        if self.output.is_none() {
+            self.output.clone_from(&other.output);
+        }
+        if self.by_agent.is_none() {
+            self.by_agent.clone_from(&other.by_agent);
+        }
+    }
+}
+
 /// A command the agent ran, background or not.
 #[derive(Clone, Debug)]
 pub struct Command {
@@ -257,13 +284,14 @@ impl Transcript {
         let Ok(meta) = std::fs::metadata(&self.path) else {
             return;
         };
-        self.modified = meta.modified().ok().map(util::unix_of);
         let size = meta.len();
-        self.size = size;
         if size < self.offset {
-            self.offset = 0;
-            self.partial.clear();
+            // A rotated file can reuse the same path and task IDs. Nothing
+            // from the previous transcript belongs to the new one.
+            *self = Self::new(self.path.clone(), self.by_agent.clone());
         }
+        self.size = size;
+        self.modified = meta.modified().ok().map(util::unix_of);
         if size == self.offset {
             return;
         }
@@ -764,8 +792,6 @@ pub fn summarize_line(line: &str) -> Vec<String> {
     out
 }
 
-/// Claude Code runs a shell command as `bash -c "... eval '<command>' ..."`.
-/// Gives back `<command>`, or nothing for other command lines.
 /// Whether a command line is Claude Code's shell wrapper, which reads the
 /// real command from stdin and so does not show it.
 pub fn is_wrapper(cmdline: &str) -> bool {
@@ -774,6 +800,7 @@ pub fn is_wrapper(cmdline: &str) -> bool {
         || cmdline.to_ascii_lowercase().contains("conhost.exe")
 }
 
+/// Extract the command from a Claude Code `bash -c "... eval '<command>' ..."` wrapper.
 pub fn command_in_shell(cmdline: &str) -> Option<String> {
     let start = cmdline.find("eval '")? + 6;
     let rest = &cmdline[start..];
@@ -811,7 +838,6 @@ mod tests {
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         let mut t = Transcript::new(path, None);
         t.poll(1 << 30);
-        std::mem::forget(dir);
         t
     }
 

@@ -166,47 +166,30 @@ pub fn background_task(event: &Value) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 
-/// What the agent is woken with: the state, why, the last line, and what to do.
+/// The optional hook shares the same read-only facts as a manual check.
+/// Raw output, prompts and command text stay in the local dashboard.
 pub fn wake_text(id: &str, job: &crate::monitor::Job) -> String {
     use crate::monitor::State;
-    let what = match job.state {
-        State::Stuck if job.looping.is_some() => {
-            "Check what the loop is waiting for and its expected interval. Report the last checkpoint. Ask before stopping or restarting anything."
-        }
-        State::Stuck => {
-            "Check the schedule, latest checkpoint and activity before diagnosing a hang. Leave deliberate pauses alone. Report the evidence and ask before stopping or restarting anything."
-        }
-        State::Asking => {
-            "It waits for an answer nobody can type. Stop it and run it again without the question (--yes, -y, --non-interactive, CI=1)."
-        }
-        State::Timeouts => {
-            "It still runs, but its calls keep timing out, so its results will have gaps. Find out what times out before you rely on it."
-        }
-        State::Over => {
-            "It ran past the time limit it was given. Stop it, or give it more time with `vitals limit`."
-        }
-        State::Ghost => {
-            "Nothing runs it any more. Treat it as gone, and start it again if its result is needed."
-        }
-        State::Left => {
-            "The subagent that started it has finished, so nobody will read its result. Stop it if nothing needs it."
-        }
-        _ => "",
-    };
-    let mut text = format!(
-        "Vitals: your background job {id} (\"{}\") is {}: {}\n{what}",
-        job.title,
-        job.state.tag(),
-        job.why
+    let facts = crate::ping::Facts::for_job(
+        Some(id),
+        job.main_pid,
+        &job.pids,
+        job.state,
+        job.progress.as_ref(),
+        crate::util::now(),
     );
-    if let Some(last) = job.lines.back() {
-        text.push_str(&format!(
-            "\nIts last line: {}",
-            crate::util::fit(last.text.trim(), 300)
-        ));
-    }
-    text.push_str("\nThe vitals-fix skill has more on what to do.");
-    text
+    let hint = match job.state {
+        State::Stuck => {
+            "Check the schedule, latest checkpoint and activity before diagnosing a hang."
+        }
+        State::Asking => "Report that input may be needed. Leave the decision to the user.",
+        State::Timeouts => "Check which operations timed out and whether results are missing.",
+        State::Over => "Report the time limit and elapsed time.",
+        State::Ghost => "Verify the original worker has exited. Do not start a duplicate.",
+        State::Left => "Check whether the worker is still needed after its subagent finished.",
+        _ => return facts.message(false),
+    };
+    format!("{} {hint}", facts.message(false))
 }
 
 /// Claude Code's settings file, where the hook goes.

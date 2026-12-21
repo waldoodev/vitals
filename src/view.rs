@@ -121,15 +121,7 @@ impl JobView {
     /// Lines in the last `secs` seconds.
     pub fn recent(&self, secs: i64) -> Minute {
         let now = self.seconds.last().map(|s| s.at).unwrap_or(0);
-        let mut sum = Minute::default();
-        for s in self.seconds.iter().filter(|s| now - s.at < secs) {
-            sum.lines += s.lines;
-            sum.bytes += s.bytes;
-            sum.timeouts += u32::from(s.timeouts);
-            sum.errors += u32::from(s.errors);
-            sum.retries += u32::from(s.retries);
-        }
-        sum
+        Minute::window(self.seconds.iter(), now, secs, 0)
     }
 
     /// Seconds since the last sign of life.

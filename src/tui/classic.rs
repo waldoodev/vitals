@@ -478,7 +478,7 @@ fn advice(job: &JobView) -> Option<&'static str> {
             "Check the last checkpoint and expected pause. I sets the interval. P asks the agent to investigate."
         }
         State::Ghost => {
-            "Nothing runs it, so there is nothing to stop. Tell the agent the task is gone, so it stops waiting for it."
+            "No worker found. Check the latest checkpoint and look for detached work before retrying."
         }
         State::Timeouts => {
             "The service it calls is slow or refusing. The output says which calls fail (Enter)."
@@ -487,7 +487,7 @@ fn advice(job: &JobView) -> Option<&'static str> {
         State::Over => "Stop it (S), or give it more time (L).",
         State::Died => "It ended with an error: the last lines of output say why (Enter).",
         State::Asking => {
-            "Nobody can answer it in the background. Stop it (S) and run it again with the answer given, like --yes."
+            "Review the prompt in the original terminal. Confirm what it will do before answering."
         }
         State::Left => {
             "The subagent that started it is done, so nobody reads it. Stop it (S) if nothing needs it."

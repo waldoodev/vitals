@@ -258,14 +258,14 @@ fn advice(job: &JobView) -> Option<String> {
         }
         State::Stuck => "Check its schedule and latest checkpoint. Use I for an expected pause or P to ask the agent.".into(),
         State::Ghost => format!(
-            "Nothing runs it, so there is nothing to stop. Tell the agent that task {} is gone, so it stops waiting for it.",
+            "No worker found for task {}. Check the latest checkpoint and look for detached work before retrying.",
             job.task_id().unwrap_or("?")
         ),
         State::Timeouts => "The service it calls is slow or refusing. Its output says which calls fail; a time limit (l) stops it running on for ever.".into(),
         State::Errors => "It keeps hitting errors: the output says which.".into(),
         State::Over => "Stop it (s), or give it more time (l).".into(),
         State::Died => "It ended with an error: the last lines of its output say why.".into(),
-        State::Asking => "Nobody can answer it in the background. Stop it (s) and run it again with the answer given, like --yes.".into(),
+        State::Asking => "Review the prompt in the original terminal. Confirm what it will do before answering.".into(),
         State::Left => "The subagent that started it is done, so nobody reads it. Stop it (s) if nothing needs it.".into(),
         State::Flawed => "Do not trust \"done\" yet: its output shows what failed on the way. Check its results.".into(),
         State::Quiet | State::Wait if job.longest_gap > 0 => format!(

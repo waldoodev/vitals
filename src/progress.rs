@@ -61,6 +61,10 @@ impl Progress {
     }
 
     pub fn observe(slot: &mut Option<Self>, line: &str, at: i64, source: usize) {
+        // A log discovered later can contain an older stage or counter.
+        if slot.as_ref().is_some_and(|p| at < p.changed_at) {
+            return;
+        }
         if !line.contains(['/', '%']) && !line.contains(" of ") {
             if slot.as_ref().is_some_and(|p| p.source == source) && STAGE.is_match(line) {
                 *slot = None
@@ -168,6 +172,17 @@ mod tests {
             assert!(p.is_none(), "{text}");
         }
     }
+    #[test]
+    fn stale_backlog_cannot_replace_or_reset_newer_progress() {
+        let mut p = None;
+        Progress::observe(&mut p, "processed 640/1000", 120, 0);
+        Progress::observe(&mut p, "processed 120/1000", 60, 1);
+        Progress::observe(&mut p, "stage 1", 50, 0);
+        assert_eq!(p.as_ref().unwrap().percent, 64);
+        Progress::observe(&mut p, "stage 2", 140, 0);
+        assert!(p.is_none());
+    }
+
     #[test]
     fn repeats_are_not_progress_and_a_new_stage_resets_speed() {
         let mut p = None;

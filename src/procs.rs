@@ -87,7 +87,9 @@ impl Procs {
             children: HashMap::new(),
             msys: HashMap::new(),
             msys_at: None,
-            me: std::process::id(),
+            // Never hide a synthetic worker just because the test runner
+            // happens to use the same OS-assigned PID.
+            me: u32::MAX,
         };
         procs.link();
         procs
@@ -212,7 +214,11 @@ impl Procs {
         };
         let mut picks = Vec::new();
         for p in self.all.values() {
-            if p.parent.is_some() && p.parent.is_some_and(|pp| snapshot.contains_key(&pp)) {
+            // A cached PID can now refer to a completely unrelated, newer
+            // process. Revalidate it even when the PID is still in the table.
+            if p.parent
+                .is_some_and(|pp| pp != p.pid && started_before(pp, p.start))
+            {
                 continue;
             }
             let pick = p
@@ -227,9 +233,7 @@ impl Procs {
             picks.push((p.pid, pick));
         }
         for (pid, pick) in picks {
-            if let Some(p) = self.all.get_mut(&pid)
-                && pick.is_some()
-            {
+            if let Some(p) = self.all.get_mut(&pid) {
                 p.parent = pick;
             }
         }
@@ -253,7 +257,7 @@ impl Procs {
                 self.children.entry(parent).or_default().push(p.pid);
             }
         }
-        // No loops, whatever the sources said.
+        // Keep sibling order independent of the process table's hash order.
         for kids in self.children.values_mut() {
             kids.sort_unstable();
         }
@@ -278,11 +282,17 @@ impl Procs {
     /// Every program below `pid`, through ended ones too, nearest first.
     /// Only the living are returned.
     pub fn descendants(&self, pid: u32) -> Vec<u32> {
+        self.descendants_except(pid, |_| false)
+    }
+
+    /// Walk through dead launchers, pruning entire subtrees at an ownership
+    /// boundary. A nested agent and its workers belong to that agent.
+    pub(crate) fn descendants_except(&self, pid: u32, skip: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut out = Vec::new();
         let mut queue: VecDeque<u32> = self.children(pid).iter().copied().collect();
         let mut seen = HashSet::from([pid]);
         while let Some(next) = queue.pop_front() {
-            if !seen.insert(next) {
+            if !seen.insert(next) || skip(next) {
                 continue;
             }
             if self.alive(next) {
@@ -487,6 +497,21 @@ I     774     759     752      30012  ?         197609 18:31:15 /usr/bin/bash
         assert_eq!(parents.get(&30012), Some(&12992));
         assert_eq!(parents.get(&18472), Some(&30012));
         assert_eq!(parents.get(&36952), None);
+    }
+
+    #[test]
+    fn a_cached_parent_link_is_dropped_when_the_pid_is_reused() {
+        let mut procs = Procs::from_list(vec![
+            fake(10, None, "codex", "codex", 100),
+            fake(20, Some(10), "python", "python job.py", 150),
+        ]);
+        assert_eq!(procs.children(10), [20]);
+        procs
+            .all
+            .insert(10, fake(10, None, "gemini", "gemini", 300));
+        procs.link();
+        assert_eq!(procs.get(20).unwrap().parent, None);
+        assert!(procs.children(10).is_empty());
     }
 
     #[test]

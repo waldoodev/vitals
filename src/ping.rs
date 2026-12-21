@@ -30,7 +30,27 @@ pub struct Facts {
 }
 
 impl Facts {
-    fn message(&self, fix: bool) -> String {
+    pub(crate) fn for_job(
+        task: Option<&str>,
+        pid: Option<u32>,
+        pids: &[u32],
+        state: crate::monitor::State,
+        progress: Option<&crate::progress::Progress>,
+        at: i64,
+    ) -> Self {
+        Self {
+            pid: pid
+                .filter(|n| pids.contains(n))
+                .or_else(|| pids.first().copied()),
+            task: task.map(str::to_owned),
+            state: state.tag().to_owned(),
+            counts: progress.and_then(|p| p.done.zip(p.total)),
+            percent: progress.map(|p| p.percent),
+            changed: progress.map(|p| (at - p.changed_at).max(0)),
+        }
+    }
+
+    pub(crate) fn message(&self, fix: bool) -> String {
         if self.state == "SESSION" {
             return "Vitals session check. Report progress on your current jobs, what changed and any blockers. Read only. Do not modify, stop or restart anything.".into();
         }
@@ -98,7 +118,6 @@ impl Draft {
         let linked = owner.filter(|_| {
             !(j.agent == "claude-code" && j.origin == crate::monitor::Origin::Detached)
         });
-        let p = j.progress.as_ref();
         Some(Self {
             loaded: owner.is_some_and(|s| s.busy.is_some()),
             job: key.to_owned(),
@@ -110,17 +129,14 @@ impl Draft {
                 .unwrap_or_else(|| "Unlinked job".into()),
             thread: linked.and_then(|x| x.thread.clone()),
             pid: owner.and_then(|x| x.pid),
-            facts: Facts {
-                pid: j
-                    .main_pid
-                    .filter(|n| j.pids.contains(n))
-                    .or_else(|| j.pids.first().copied()),
-                task: key.strip_prefix("task:").map(String::from),
-                state: j.state.tag().to_owned(),
-                counts: p.and_then(|p| p.done.zip(p.total)),
-                percent: p.map(|p| p.percent),
-                changed: p.map(|p| (s.at - p.changed_at).max(0)),
-            },
+            facts: Facts::for_job(
+                key.strip_prefix("task:"),
+                j.main_pid,
+                &j.pids,
+                j.state,
+                j.progress.as_ref(),
+                s.at,
+            ),
         })
     }
     pub fn message(&self, fix: bool) -> String {

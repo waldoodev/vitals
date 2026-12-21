@@ -489,8 +489,8 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
             for t in (at..at + 60).step_by(3) {
                 let s = second(spec.act, id, t, started);
                 sum.lines += s.lines * 3;
-                sum.timeouts += u32::from(s.timeouts) * 3;
-                sum.retries += u32::from(s.retries) * 3;
+                sum.timeouts += s.timeouts * 3;
+                sum.retries += s.retries * 3;
                 if s.lines > 0 || s.cpu >= 1.0 {
                     sum.lively += 3;
                 }
@@ -573,15 +573,7 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         .map(|s| s.at)
         .or(quiet_from)
         .or(Some(started));
-    let recent = |secs: i64| -> Minute {
-        let mut sum = Minute::default();
-        for s in seconds.iter().filter(|s| now - s.at < secs) {
-            sum.lines += s.lines;
-            sum.timeouts += u32::from(s.timeouts);
-            sum.retries += u32::from(s.retries);
-        }
-        sum
-    };
+    let recent = |secs: i64| Minute::window(seconds.iter(), now, secs, 0);
     let silence = now - last_life.unwrap_or(now);
     let (state, why, limit, conns, orphan, ghost_since, exit_code, end_note) = match spec.act {
         Act::Hung => (

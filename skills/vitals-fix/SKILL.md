@@ -17,7 +17,7 @@ No output, no processor and no disk for the stuck time (10 minutes unless `--stu
 
 ## ASKING
 
-It printed a question (`[y/N]`, `Password:`, `Press Enter`, an editor) and waits. A background job has no keyboard: nobody will ever answer. Stop it and run it again without the question: `--yes` / `-y`, `--non-interactive`, `CI=1`, `git commit -m "..."` instead of an editor, `GIT_EDITOR=true`, or the answer piped in. Ask the user for a password; never guess one.
+The job may be waiting for input. Inspect the original terminal and explain the decision to the user. Leave the prompt unanswered until they choose. Never bypass confirmation or ask for a password in chat. Credentials belong in the application's own secure prompt.
 
 ## TIMEOUT and ERRORS
 
@@ -25,15 +25,15 @@ Its output keeps showing timeouts (or errors); the line has the count and the fi
 
 ## OVER
 
-It ran past the time limit someone gave it. Stop it, or give it more time: `vitals limit <job> 4h`.
+Report the configured time limit and elapsed time. Ask before changing the limit or stopping the job.
 
 ## LEFT
 
-The subagent that started it has finished, but the job still runs and nobody will read its result. Stop it if nothing needs it. If its result matters, wait on it yourself with `vitals wait <job>`.
+The subagent that started it has finished. Check whether another job needs its output. Use `vitals wait <job>` to wait for the worker if needed.
 
 ## GHOST
 
-The agent still counts it as running, but no program runs it. There is nothing to stop. Treat it as gone, and start it again if its result is needed.
+The agent counts a task as running, but Vitals cannot locate its worker. Check the process tree and latest checkpoint for detached work. Confirm the job has ended and ask before starting another run.
 
 ## CHECK
 

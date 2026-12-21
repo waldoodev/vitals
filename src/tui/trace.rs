@@ -47,8 +47,8 @@ impl Pen {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Beat {
     lines: u32,
-    timeouts: u16,
-    errors: u16,
+    timeouts: u32,
+    errors: u32,
     busy: f32,
     known: bool,
 }
