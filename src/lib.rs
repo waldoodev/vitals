@@ -12,18 +12,24 @@
 //! `--stop`).
 
 pub mod agents;
+pub mod cadence;
 pub mod classify;
 pub mod claude;
 pub mod cli;
+pub mod codex;
 pub mod demo;
 pub mod fake;
 pub mod follow;
 pub mod limits;
 pub mod monitor;
+pub mod ping;
 pub mod procs;
+pub mod progress;
+pub mod savings;
 pub mod setup;
 pub mod store;
 pub mod sys;
+pub mod track;
 pub mod tui;
 pub mod util;
 pub mod view;

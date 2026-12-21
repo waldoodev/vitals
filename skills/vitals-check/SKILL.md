@@ -10,7 +10,7 @@ Vitals finds the AI agents on this computer (Claude Code, Codex and others) and 
 ## Commands
 
 - `vitals status <job>`: one line, `STATE: title - why`, and the job's last line of output. `--json` for fields (state, why, running_for, lines, timeouts, errors, last_line).
-- `vitals list`: every agent and every job, as text. `--json` for scripts. Jobs that ended stay listed for 30 minutes.
+- `vitals list` shows detected agents and jobs. Both list and status include measured progress in `--json` when available. `vitals codex-sessions` queries the local Codex daemon for loaded conversations, including idle ones. A running monitor can keep ended jobs for 30 minutes. A fresh process may not have their history.
 - `vitals watch --for 10m`: a line each time a job changes state. `--only <words>` for some jobs, `--json` for one object a line.
 - `vitals wait <job>`: waits until the job ends or goes wrong. See the vitals-wait skill.
 - `vitals stop <job> --yes`: stops the job and every program it started.
@@ -19,7 +19,7 @@ Vitals finds the AI agents on this computer (Claude Code, Codex and others) and 
 
 ## Before you say a job finished
 
-Run `vitals status <job>`. Only `DONE` means it finished fine for sure. `CHECK` means it says it finished but had timeouts or errors on the way: look at its results first, and tell the user. `ENDED` means how it ended is not known.
+Run `vitals status <job>`. `DONE` means the observed exit was successful. Verify results when output was unavailable. A 100% counter alone does not confirm success. `CHECK` means the output contained problems worth investigating. `ENDED` means how it ended is unknown.
 
 ## States
 

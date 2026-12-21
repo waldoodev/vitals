@@ -27,7 +27,9 @@ grep -q '"agents"' "$work/list.json" || fail "the JSON has no agents field: $(he
 
 echo "== the window, drawn without a terminal"
 "$vitals" snapshot --demo --width 100 --height 30 > "$work/window.txt"
-grep -q "AGENTS AND JOBS" "$work/window.txt" || fail "the window was not drawn"
+grep -q "SESSION / JOB" "$work/window.txt" || fail "the window was not drawn"
+"$vitals" savings --demo --checks 2 --json > "$work/savings.json" || fail "savings comparison failed"
+grep -q '"fewer_polls":1' "$work/savings.json" || fail "incorrect savings comparison"
 # With no terminal it says so, and does not hang.
 if "$vitals" < /dev/null > "$work/notty.txt" 2>&1; then
     fail "the window started without a terminal"

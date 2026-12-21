@@ -1,6 +1,6 @@
 //! The window: every agent and the jobs it started, moving live.
 //!
-//! Two looks show the same things. The classic look (the default) has the
+//! Sessions groups work by conversation. The classic look has the
 //! panels of Undone: the agents and their jobs on the left, each with a bar
 //! a second that moves as it works, and the picked job on the right with a
 //! live chart. The monitor look is built like a bedside monitor: a trace
@@ -13,6 +13,7 @@ mod classic;
 mod colors;
 mod logo;
 mod paint;
+mod sessions;
 mod snapshot;
 mod theme;
 mod trace;
@@ -38,6 +39,8 @@ use std::time::{Duration, Instant};
 /// How the window looks.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
 pub enum Look {
+    /// Conversations with running jobs and measured progress.
+    Sessions,
     /// Like a bedside monitor: a moving trace and big numbers per job.
     Monitor,
     /// Two panels, like Undone.
@@ -47,6 +50,7 @@ pub enum Look {
 /// What the window asks the monitor to do.
 #[derive(Clone, Debug)]
 pub enum Ask {
+    Interval(String, i64, Option<i64>),
     Stop(String),
     Limit {
         matches: String,
@@ -58,6 +62,8 @@ pub enum Ask {
 
 #[derive(Clone, PartialEq, Debug)]
 enum Popup {
+    Interval(String, i64),
+    Savings(String, Option<crate::savings::Sample>, Option<f64>),
     Help,
     Stop(String),
     Limit(String),
@@ -65,6 +71,8 @@ enum Popup {
 
 #[derive(Clone, PartialEq, Debug)]
 enum Hit {
+    Issue(String),
+    Fold(String),
     Job(String),
     Cmd(Cmd),
     Step(Option<i64>),
@@ -119,7 +127,7 @@ impl Filter {
             // What runs, and what still needs you. What ended is in Ended.
             Filter::All => !job.finished() || job.needs_you(),
             Filter::NeedYou => job.needs_you(),
-            Filter::Running => job.ended.is_none() && job.state != State::Ghost,
+            Filter::Running => !job.finished() && !job.state.ended(),
             Filter::Ended => job.finished(),
         }
     }
@@ -127,6 +135,14 @@ impl Filter {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Cmd {
+    Interval,
+    Savings,
+    NextIssue,
+    Ping,
+    Inspect,
+    Repair,
+    Send,
+    Copy,
     Open,
     Back,
     Stop,
@@ -153,6 +169,12 @@ enum Row {
 }
 
 pub struct App {
+    draft: Option<crate::ping::Draft>,
+    send_visible: bool,
+    repair: bool,
+    delivery: Option<(crate::ping::Draft, bool, bool)>,
+    sending: bool,
+    folded: std::collections::HashSet<String>,
     look: Look,
     snap: Snapshot,
     /// Frames drawn, ten a second.
@@ -186,8 +208,18 @@ pub struct App {
 impl App {
     pub fn new(look: Look, demo: bool) -> App {
         App {
+            draft: None,
+            send_visible: false,
+            repair: false,
+            delivery: None,
+            sending: false,
+            folded: Default::default(),
             pen: Pen::Line,
-            filter: Filter::All,
+            filter: if look == Look::Sessions {
+                Filter::Running
+            } else {
+                Filter::All
+            },
             pick: 0,
             focus: None,
             look,
@@ -215,8 +247,30 @@ impl App {
         for note in snap.notes.drain(..) {
             self.note = Some((note, self.tick + 60));
         }
+        // A loaded chat isn't work. Keep history for the explicit review
+        // filters, but never render a conversation without a job.
+        let owners: std::collections::HashSet<_> = snap
+            .jobs
+            .iter()
+            .filter(|j| !j.spent())
+            .filter_map(|j| j.session.as_deref())
+            .collect();
+        snap.sessions.retain(|s| owners.contains(s.key.as_str()));
+        self.folded.retain(|key| owners.contains(key.as_str()));
         self.snap = snap;
         self.waiting = false;
+        self.ensure_selection();
+    }
+
+    fn ensure_selection(&mut self) {
+        if self.focused_session().is_some_and(|s| {
+            self.snap
+                .jobs
+                .iter()
+                .any(|j| j.session.as_ref() == Some(&s.key) && self.shown(j))
+        }) {
+            return;
+        }
         // Keep the selection on a job that is still there; start on the
         // one that most needs a look.
         let keys = self.job_order();
@@ -227,29 +281,33 @@ impl App {
         if !still_there {
             let worst = keys.iter().copied().max_by_key(|i| {
                 let j = &self.snap.jobs[*i];
-                (j.state.weight(), std::cmp::Reverse(*i))
+                (self.priority(j), std::cmp::Reverse(*i))
             });
+            self.bedside = false;
             self.selected = worst.map(|i| self.snap.jobs[i].key.clone());
+            if self.selected.is_none() && self.look == Look::Sessions {
+                self.next_session(false)
+            }
             self.out_scroll = 0;
         }
     }
 
     fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        let shown = |j: &JobView| !(self.hide_ended && j.finished()) && self.filter.keeps(j);
         for (si, session) in self.snap.sessions.iter().enumerate() {
             let jobs: Vec<usize> = (0..self.snap.jobs.len())
                 .filter(|ji| {
                     let job = &self.snap.jobs[*ji];
-                    job.session.as_deref() == Some(session.key.as_str()) && shown(job)
+                    job.session.as_deref() == Some(session.key.as_str()) && self.shown(job)
                 })
                 .collect();
-            // With a filter on, an agent without such jobs is left out.
-            if jobs.is_empty() && self.filter != Filter::All {
+            if jobs.is_empty() {
                 continue;
             }
             rows.push(Row::Session(si));
-            rows.extend(jobs.into_iter().map(Row::Job));
+            if self.look != Look::Sessions || !self.folded.contains(&session.key) {
+                rows.extend(jobs.into_iter().map(Row::Job));
+            }
         }
         let loose: Vec<usize> = self
             .snap
@@ -257,7 +315,7 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, j)| {
-                shown(j)
+                self.shown(j)
                     && j.session
                         .as_ref()
                         .is_none_or(|s| !self.snap.sessions.iter().any(|x| &x.key == s))
@@ -290,6 +348,18 @@ impl App {
     fn move_selection(&mut self, by: i64) {
         let order = self.job_order();
         if order.is_empty() {
+            if self.look == Look::Sessions && by != 0 {
+                self.next_session(by < 0)
+            }
+            return;
+        }
+        if let Some(key) = self.focused_session().map(|s| &s.key)
+            && let Some(i) = order
+                .iter()
+                .find(|i| self.snap.jobs[**i].session.as_ref() == Some(key))
+        {
+            self.selected = Some(self.snap.jobs[*i].key.clone());
+            self.out_scroll = 0;
             return;
         }
         let at = self
@@ -308,7 +378,42 @@ impl App {
 
     fn run(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::Filter => self.set_filter(self.filter.next()),
+            Cmd::Interval => {
+                if let Some(j) = self.job().filter(|j| Filter::Running.keeps(j)) {
+                    let current = j.interval;
+                    self.popup = Some(Popup::Interval(j.key.clone(), j.started));
+                    self.pick = crate::cadence::STEPS
+                        .iter()
+                        .position(|v| *v == current)
+                        .unwrap_or_default();
+                } else {
+                    self.say("Select a running job first.")
+                }
+            }
+            Cmd::Savings => {
+                if let Some(j) = self.job() {
+                    self.popup = Some(Popup::Savings(
+                        sessions::label(j),
+                        crate::savings::Sample::from_job(j),
+                        crate::savings::configured_price(),
+                    ));
+                    self.pick = 0;
+                } else {
+                    self.say("Select a job first.")
+                }
+            }
+            Cmd::Ping => self.open_ping(),
+            Cmd::Inspect => {
+                self.repair = false;
+                self.send_visible = false;
+            }
+            Cmd::Repair => {
+                self.repair = self.draft.as_ref().is_some_and(|d| !d.job.starts_with('@'));
+                self.send_visible = false;
+            }
+            Cmd::Send | Cmd::Copy => self.confirm_ping(cmd == Cmd::Copy),
+            Cmd::NextIssue => self.next_issue(),
+            Cmd::Filter => self.rotate_filter(false),
             Cmd::Pen => {
                 self.pen = self.pen.next();
                 self.say(format!(
@@ -317,6 +422,20 @@ impl App {
                 ));
             }
             Cmd::Open => {
+                if let Some(s) = self.focused_session() {
+                    let key = s.key.clone();
+                    self.folded.remove(&key);
+                    if let Some(i) = self
+                        .job_order()
+                        .into_iter()
+                        .find(|i| self.snap.jobs[*i].session.as_ref() == Some(&key))
+                    {
+                        self.selected = Some(self.snap.jobs[i].key.clone());
+                    } else {
+                        self.say("No visible jobs here. P checks the session.")
+                    }
+                    return;
+                }
                 if self.job().is_some() {
                     self.bedside = true;
                     self.out_scroll = 0;
@@ -325,11 +444,19 @@ impl App {
             Cmd::Back => {
                 if self.popup.is_some() {
                     self.popup = None;
+                } else if self.look == Look::Sessions
+                    && !self.bedside
+                    && self.filter != Filter::Running
+                {
+                    self.set_filter(Filter::Running);
                 } else {
                     self.bedside = false;
                 }
             }
-            Cmd::Close => self.popup = None,
+            Cmd::Close => {
+                self.popup = None;
+                self.draft = None;
+            }
             Cmd::Stop => {
                 let Some(job) = self.job() else { return };
                 if job.pids.is_empty() {
@@ -366,6 +493,7 @@ impl App {
             Cmd::LimitStop => self.limit_stop = !self.limit_stop,
             Cmd::HideEnded => {
                 self.hide_ended = !self.hide_ended;
+                self.ensure_selection();
                 self.say(if self.hide_ended {
                     "Ended jobs hidden (h shows them)."
                 } else {
@@ -373,10 +501,23 @@ impl App {
                 });
             }
             Cmd::Look => {
+                let was_sessions = self.look == Look::Sessions;
                 self.look = match self.look {
-                    Look::Monitor => Look::Classic,
+                    Look::Sessions => Look::Classic,
                     Look::Classic => Look::Monitor,
+                    Look::Monitor => Look::Sessions,
                 };
+                if self.look == Look::Sessions {
+                    self.filter = Filter::Running;
+                    self.hide_ended = false;
+                } else if was_sessions && self.filter == Filter::Running {
+                    self.filter = Filter::All;
+                }
+                self.folded.clear();
+                if self.selected.as_deref().is_some_and(|k| k.starts_with('@')) {
+                    self.selected = None;
+                }
+                self.ensure_selection();
             }
             Cmd::Help => self.popup = Some(Popup::Help),
             Cmd::Quit => self.quit = true,
@@ -393,6 +534,13 @@ impl App {
     /// Shows only some jobs, and keeps a shown job picked.
     fn set_filter(&mut self, filter: Filter) {
         self.filter = filter;
+        if self.look == Look::Sessions {
+            self.folded.clear();
+            self.bedside = false;
+            self.hide_ended = false;
+            self.ensure_selection();
+            return;
+        }
         let order = self.job_order();
         let kept = self
             .selected
@@ -439,9 +587,48 @@ impl App {
             self.quit = true;
             return;
         }
+        if self.draft.is_some() {
+            match code {
+                KeyCode::Esc => self.run(Cmd::Close),
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('1') => self.run(Cmd::Inspect),
+                KeyCode::Right | KeyCode::Down | KeyCode::Char('2') => self.run(Cmd::Repair),
+                KeyCode::Char('c') | KeyCode::Char('C') => self.run(Cmd::Copy),
+                KeyCode::Enter => self.run(Cmd::Send),
+                _ => {}
+            }
+            return;
+        }
         if let Some(popup) = self.popup.clone() {
             match (popup, code) {
                 (_, KeyCode::Esc) => self.popup = None,
+                (
+                    Popup::Interval(..) | Popup::Savings(..),
+                    KeyCode::Left | KeyCode::Up | KeyCode::BackTab,
+                ) => self.pick = self.pick.saturating_sub(1),
+                (Popup::Interval(..), KeyCode::Right | KeyCode::Down | KeyCode::Tab) => {
+                    self.pick = (self.pick + 1).min(crate::cadence::STEPS.len() - 1)
+                }
+                (Popup::Savings(..), KeyCode::Right | KeyCode::Down | KeyCode::Tab) => {
+                    self.pick = (self.pick + 1).min(crate::savings::CHECKS.len() - 1)
+                }
+                (Popup::Savings(..), KeyCode::Enter | KeyCode::Char('$')) => self.popup = None,
+                (Popup::Interval(key, started), KeyCode::Enter) => {
+                    self.popup = None;
+                    if self
+                        .snap
+                        .jobs
+                        .iter()
+                        .any(|j| j.key == key && j.started == started && Filter::Running.keeps(j))
+                    {
+                        self.asks.push(Ask::Interval(
+                            key,
+                            started,
+                            crate::cadence::STEPS[self.pick],
+                        ));
+                    } else {
+                        self.say("Job changed. No interval saved.")
+                    }
+                }
                 (Popup::Help, _) => self.popup = None,
                 // Yes or No: the arrows pick, Enter does it.
                 (
@@ -492,11 +679,14 @@ impl App {
         match code {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.quit = true,
             KeyCode::Esc => self.run(Cmd::Back),
+            KeyCode::Tab | KeyCode::BackTab if self.look == Look::Sessions && !self.bedside => {
+                self.next_session(code == KeyCode::BackTab)
+            }
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             // Up and down pick a job; left and right pick what is shown.
-            KeyCode::Left if !self.bedside => self.set_filter(self.filter.prev()),
-            KeyCode::Right if !self.bedside => self.set_filter(self.filter.next()),
+            KeyCode::Left if !self.bedside => self.rotate_filter(true),
+            KeyCode::Right if !self.bedside => self.rotate_filter(false),
             KeyCode::Home => self.move_selection(-10_000),
             KeyCode::End => self.move_selection(10_000),
             KeyCode::PageUp => {
@@ -522,8 +712,34 @@ impl App {
             }
             KeyCode::Char('s') | KeyCode::Char('S') => self.run(Cmd::Stop),
             KeyCode::Char('l') | KeyCode::Char('L') => self.run(Cmd::Limit),
-            KeyCode::Char('h') | KeyCode::Char('H') => self.run(Cmd::HideEnded),
+            KeyCode::Char('h') | KeyCode::Char('H') if self.look != Look::Sessions => {
+                self.run(Cmd::HideEnded)
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') if self.look == Look::Sessions => {
+                self.run(Cmd::NextIssue)
+            }
             KeyCode::Char('v') | KeyCode::Char('V') => self.run(Cmd::Look),
+            KeyCode::Char('p') | KeyCode::Char('P') => self.run(Cmd::Ping),
+            KeyCode::Char('i') | KeyCode::Char('I') => self.run(Cmd::Interval),
+            KeyCode::Char('$') | KeyCode::Char('b') | KeyCode::Char('B') => self.run(Cmd::Savings),
+            KeyCode::Char(' ') if self.look == Look::Sessions && !self.bedside => {
+                if let Some(key) = self
+                    .focused_session()
+                    .map(|s| s.key.clone())
+                    .or_else(|| self.job().and_then(|j| j.session.clone()))
+                {
+                    self.toggle_session(key)
+                } else {
+                    self.folded.clear();
+                    self.move_selection(0)
+                }
+            }
+            KeyCode::Char('a') if self.look == Look::Sessions => {
+                self.folded.clear();
+                if self.selected.is_none() {
+                    self.move_selection(0)
+                }
+            }
             KeyCode::Char('d') | KeyCode::Char('D') => self.run(Cmd::Dismiss),
             KeyCode::Char('t') | KeyCode::Char('T') => self.run(Cmd::Pen),
             KeyCode::Char('f') | KeyCode::Char('F') => self.run(Cmd::Filter),
@@ -540,9 +756,23 @@ impl App {
             .rev()
             .find(|(rect, _)| rect.contains(Position { x, y }))
             .map(|(_, hit)| hit.clone());
+        if self.draft.is_some() {
+            if kind == MouseEventKind::Down(MouseButton::Left)
+                && let Some(Hit::Cmd(
+                    cmd @ (Cmd::Inspect | Cmd::Repair | Cmd::Send | Cmd::Copy | Cmd::Close),
+                )) = hit
+            {
+                self.run(cmd);
+            }
+            return;
+        }
         match kind {
             MouseEventKind::Down(MouseButton::Left) => match hit {
                 Some(Hit::Cmd(cmd)) => self.run(cmd),
+                Some(Hit::Issue(key)) if self.popup.is_none() => self.reveal_issue(&key),
+                Some(Hit::Issue(_)) => {}
+                Some(Hit::Fold(key)) if self.popup.is_none() => self.toggle_session(key),
+                Some(Hit::Fold(_)) => {}
                 Some(Hit::Step(step)) => self.pick_limit(step),
                 Some(Hit::Filter(filter)) => self.set_filter(filter),
                 Some(Hit::Job(key)) => {
@@ -615,7 +845,7 @@ impl App {
         }
         let lit = self.hovered(rect) || self.focus == Some(cmd);
         let (fg, bg) = match (self.look, lit) {
-            (Look::Classic, false) => (color, theme::BUTTON),
+            (Look::Classic | Look::Sessions, false) => (color, theme::BUTTON),
             (Look::Monitor, false) => (color, theme::ward::BAY),
             (_, true) => (theme::BG, color),
         };
@@ -640,16 +870,22 @@ impl App {
             self.note = None;
         }
         match self.look {
+            Look::Sessions if self.bedside && self.job().is_some() => self.render_ward(frame),
+            Look::Sessions => self.render_sessions(frame),
             Look::Monitor => self.render_ward(frame),
             Look::Classic => self.render_classic(frame),
         }
         self.render_popup(frame);
+        if self.draft.is_some() {
+            self.render_ping(frame);
+        }
     }
 
     fn render_popup(&mut self, frame: &mut Frame) {
         let Some(popup) = self.popup.clone() else {
             return;
         };
+        self.zones.clear();
         let area = frame.area();
         let (bg, line, text, dim, accent) = match self.look {
             Look::Monitor => (
@@ -659,7 +895,7 @@ impl App {
                 theme::ward::DIM,
                 theme::ward::GREEN,
             ),
-            Look::Classic => (
+            Look::Classic | Look::Sessions => (
                 theme::PANEL,
                 theme::CYAN,
                 theme::TEXT,
@@ -670,6 +906,96 @@ impl App {
         let mut lines: Vec<(String, Style)> = Vec::new();
         let title;
         match &popup {
+            Popup::Interval(key, _) => {
+                title = "EXPECTED CHECK INTERVAL";
+                let job = self.snap.jobs.iter().find(|j| &j.key == key);
+                lines.push((
+                    job.map(sessions::label).unwrap_or_default(),
+                    Style::new().fg(text),
+                ));
+                lines.push((
+                    "How long can this job sleep between checks?".into(),
+                    Style::new().fg(text),
+                ));
+                lines.push((
+                    "Only changes inactivity warnings for this run.".into(),
+                    Style::new().fg(dim),
+                ));
+                lines.push(("No scheduling or stop action.".into(), Style::new().fg(dim)));
+                let sec = crate::cadence::STEPS[self.pick];
+                let label = sec
+                    .map(|s| format!("Every {} min · {}s grace", s / 60, crate::cadence::grace(s)))
+                    .unwrap_or_else(|| "Auto · learn from observed pauses".into());
+                lines.push((
+                    format!("‹   {label}   ›"),
+                    Style::new().fg(accent).add_modifier(Modifier::BOLD),
+                ));
+                lines.push((
+                    "← → choose    Enter save    Esc cancel".into(),
+                    Style::new().fg(text),
+                ));
+            }
+            Popup::Savings(name, sample, price) => {
+                title = "TOKEN SAVINGS  /  SCENARIO";
+                lines.push((name.clone(), Style::new().fg(accent)));
+                if let Some(s) = sample {
+                    let reads = crate::savings::CHECKS[self.pick];
+                    let r = s.compare(reads, *price);
+                    lines.push((
+                        format!(
+                            "Recent log · {} lines       {} tokens",
+                            s.lines, s.log_tokens
+                        ),
+                        Style::new().fg(text),
+                    ));
+                    lines.push((
+                        format!("One compact status          {} tokens", s.status_tokens),
+                        Style::new().fg(text),
+                    ));
+                    lines.push((String::new(), Style::new()));
+                    lines.push((
+                        format!(
+                            "‹  {reads} log read{} → 1 status  ›",
+                            if reads == 1 { "" } else { "s" }
+                        ),
+                        Style::new().fg(accent),
+                    ));
+                    lines.push((
+                        r.description(),
+                        Style::new()
+                            .fg(if r.difference > 0 {
+                                theme::GREEN
+                            } else {
+                                theme::YELLOW
+                            })
+                            .add_modifier(Modifier::BOLD),
+                    ));
+                    if let Some(cost) = r.cost() {
+                        lines.push((cost, Style::new().fg(text)))
+                    }
+                    lines.push((
+                        "Same sample each time · o200k_base reference".into(),
+                        Style::new().fg(dim),
+                    ));
+                    lines.push((
+                        "Excludes replies, history, tools and caching.".into(),
+                        Style::new().fg(dim),
+                    ));
+                    lines.push((
+                        "Hypothetical savings. Actual billing unknown.".into(),
+                        Style::new().fg(dim),
+                    ));
+                } else {
+                    lines.push((
+                        "No readable output sample. Savings unknown.".into(),
+                        Style::new().fg(text),
+                    ));
+                }
+                lines.push((
+                    "← → change reads    Esc close".into(),
+                    Style::new().fg(text),
+                ));
+            }
             Popup::Help => {
                 title = "HELP";
                 for l in HELP.lines() {
@@ -727,7 +1053,7 @@ impl App {
         }
         let width = 62u16.min(area.width.saturating_sub(4));
         let extra = match popup {
-            Popup::Help => 0,
+            Popup::Help | Popup::Savings(..) | Popup::Interval(..) => 0,
             Popup::Stop(_) => 1,
             Popup::Limit(_) => 5,
         };
@@ -739,13 +1065,23 @@ impl App {
             height,
         };
         let buf = frame.buffer_mut();
+        if matches!(popup, Popup::Savings(..) | Popup::Interval(..)) {
+            for cell in buf.content.iter_mut() {
+                cell.set_style(
+                    Style::new()
+                        .fg(theme::LINE)
+                        .bg(theme::BG)
+                        .remove_modifier(Modifier::BOLD),
+                );
+            }
+        }
         paint::fill(buf, rect, bg);
         let border = match self.look {
-            Look::Monitor => ratatui::symbols::border::ROUNDED,
+            Look::Monitor | Look::Sessions => ratatui::symbols::border::ROUNDED,
             Look::Classic => theme::ASCII,
         };
         let title = match self.look {
-            Look::Monitor => format!(" {title} "),
+            Look::Monitor | Look::Sessions => format!(" {title} "),
             Look::Classic => format!("[ {title} ]"),
         };
         let block = ratatui::widgets::Block::bordered()
@@ -758,7 +1094,7 @@ impl App {
         let inner_right = rect.right().saturating_sub(2);
         for (i, (l, style)) in lines.iter().enumerate() {
             let y = rect.y + 1 + i as u16;
-            if y >= rect.bottom() - 1 {
+            if y >= rect.bottom().saturating_sub(1) {
                 break;
             }
             paint::put(buf, rect.x + 2, y, inner_right, l, style.bg(bg));
@@ -851,7 +1187,7 @@ impl App {
                     Style::new().fg(dim).bg(bg),
                 );
             }
-            Popup::Help => {}
+            Popup::Help | Popup::Savings(..) | Popup::Interval(..) => {}
         }
     }
 }
@@ -859,7 +1195,7 @@ impl App {
 fn text_color(look: Look) -> Color {
     match look {
         Look::Monitor => theme::ward::TEXT,
-        Look::Classic => theme::TEXT,
+        Look::Classic | Look::Sessions => theme::TEXT,
     }
 }
 
@@ -874,11 +1210,14 @@ const HELP: &str = "WHAT THE STATES MEAN
   LEFT         its subagent is done, it still runs
   GHOST        agent thinks it runs, nothing runs it
   CHECK        says done, but had trouble: check it
-  DONE         finished fine, for sure
+  DONE         successful exit, check unavailable output
   STOPPED      on purpose: from vitals, the agent, a limit
   DIED / ENDED failed / ended, how is not known
 
 KEYS (the mouse works too: click, click again to open)
+  p  ping agent    space  fold session    a  expand all
+  tab  select session    n  next issue    esc  running
+  i  expected interval    $ or b  token savings scenario
   up/down  pick a job    left/right  which jobs to show
   enter  output   esc  back   s  stop it   l  time limit
   d  I know: no more alerts   f  next filter too
@@ -901,6 +1240,7 @@ pub fn run(settings: Settings, look: Look, pen: Pen, demo: bool) -> std::io::Res
                     let mut snap = crate::demo::snapshot(util::now());
                     while let Ok(ask) = ask_rx.try_recv() {
                         snap.notes.push(match ask {
+                            Ask::Interval(..) => "Demo only · No interval saved.".into(),
                             Ask::Stop(_) => "This is the demo: nothing was stopped.".into(),
                             Ask::Limit { .. } => "This is the demo: no limit was saved.".into(),
                             Ask::Dismiss(_) => "Got it.".into(),
@@ -914,12 +1254,33 @@ pub fn run(settings: Settings, look: Look, pen: Pen, demo: bool) -> std::io::Res
                     ));
                 }
             }
+            let (catalog_tx, catalog_rx) = mpsc::channel();
+            let (query_tx, query_rx) = mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                while let Ok(threads) = query_rx.recv() {
+                    let sessions = crate::codex::for_jobs(&threads).unwrap_or_default();
+                    if catalog_tx.send(sessions).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut catalog = Vec::new();
+            let mut last_query = std::collections::HashSet::new();
+            let mut updated = Instant::now();
             let mut monitor = Monitor::new(settings);
             loop {
                 let began = Instant::now();
                 let mut notes = Vec::new();
                 while let Ok(ask) = ask_rx.try_recv() {
                     match ask {
+                        Ask::Interval(key, started, s) => match monitor
+                            .set_interval(&key, started, s)
+                        {
+                            Ok(()) => {
+                                notes.push("Inactivity warning updated. Job unchanged.".into())
+                            }
+                            Err(e) => notes.push(format!("Could not set expected interval: {e}")),
+                        },
                         Ask::Stop(key) => {
                             let n = monitor.stop_job(&key);
                             notes.push(format!(
@@ -941,6 +1302,46 @@ pub fn run(settings: Settings, look: Look, pen: Pen, demo: bool) -> std::io::Res
                 }
                 monitor.tick();
                 let mut snap = monitor.view(util::now());
+                let owners: std::collections::HashSet<String> = snap
+                    .jobs
+                    .iter()
+                    .filter(|j| j.agent == "codex" && !j.spent())
+                    .filter_map(|j| j.session.as_deref()?.strip_prefix("codex:"))
+                    .filter(|id| crate::codex::valid_id(id))
+                    .map(String::from)
+                    .collect();
+                if owners.is_empty() {
+                    last_query.clear();
+                } else if (owners != last_query || updated.elapsed() >= Duration::from_secs(15))
+                    && query_tx.try_send(owners.clone()).is_ok()
+                {
+                    last_query = owners.clone();
+                    updated = Instant::now();
+                }
+                while let Ok(update) = catalog_rx.try_recv() {
+                    catalog = update;
+                }
+                catalog.retain(|s| s.thread.as_ref().is_some_and(|id| owners.contains(id)));
+                for s in &catalog {
+                    for j in snap
+                        .jobs
+                        .iter_mut()
+                        .filter(|j| j.session.as_ref() == Some(&s.key))
+                    {
+                        j.orphan = false;
+                    }
+                    if let Some(known) = snap.sessions.iter_mut().find(|k| k.key == s.key) {
+                        *known = s.clone();
+                    } else {
+                        snap.sessions.push(s.clone());
+                    }
+                }
+                snap.sessions.sort_by_key(|s| {
+                    !snap
+                        .jobs
+                        .iter()
+                        .any(|j| j.session.as_ref() == Some(&s.key) && !j.finished())
+                });
                 snap.notes = notes;
                 if snap_tx.send(snap).is_err() {
                     return;
@@ -956,12 +1357,29 @@ pub fn run(settings: Settings, look: Look, pen: Pen, demo: bool) -> std::io::Res
     let _ = crossterm::execute!(std::io::stdout(), EnableMouseCapture);
     let depth = colors::Depth::detect();
     let mut app = App::new(look, demo);
+    let (ping_tx, ping_rx) = mpsc::channel();
     app.pen = pen;
     let frame_time = Duration::from_millis(100);
     let mut last_frame = Instant::now() - frame_time;
     let result = loop {
         while let Ok(snap) = snap_rx.try_recv() {
             app.update(snap);
+        }
+        if let Some((draft, fix, copy)) = app.delivery.take() {
+            let tx = ping_tx.clone();
+            app.note = None;
+            std::thread::spawn(move || {
+                let result = if copy {
+                    crate::ping::copy(&draft.message(fix))
+                } else {
+                    draft.send(fix)
+                };
+                let _ = tx.send(result.unwrap_or_else(|e| e));
+            });
+        }
+        if let Ok(msg) = ping_rx.try_recv() {
+            app.sending = false;
+            app.note = Some((msg.to_string(), app.tick + 120));
         }
         for ask in app.asks.drain(..) {
             let _ = ask_tx.send(ask);

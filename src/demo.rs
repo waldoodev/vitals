@@ -27,6 +27,8 @@ enum Act {
     Subagent,
     /// Compiles: all processor, no output.
     Compiler,
+    /// Analysis with counters that advance at a steady rate.
+    Analysis,
     /// Running past the limit it was given.
     Overtime,
     /// Nothing runs it; the agent thinks something does.
@@ -113,6 +115,10 @@ fn second(act: Act, id: i64, t: i64, start: i64) -> Second {
             s.cpu = 280.0 + r * 110.0;
             s.io = 200_000 + (r * 900_000.0) as u64;
         }
+        Act::Analysis => {
+            s.cpu = 60.0 + r * 35.0;
+            s.lines = 1 + (hash(id, t) % 4) as u32;
+        }
         Act::Overtime => {
             if r < 0.4 {
                 s.lines = 1 + (hash(id, t) % 3) as u32;
@@ -164,6 +170,7 @@ fn text_of(act: Act, id: i64, t: i64, n: u32) -> String {
             _ => "Read: src/checkout/totals.ts".into(),
         },
         Act::Compiler => format!("Compiling crate-{} v0.{}.0", h % 300, h % 9),
+        Act::Analysis => format!("Processed {} of 10000 records", 20 * t.rem_euclid(500)),
         Act::Overtime => format!("image {}/1200 rendered (1024x1024, {} KB)", 400 + t % 800, 200 + h % 300),
         Act::Ghost => "watching for file changes...".into(),
         Act::Crashed => match n % 4 {
@@ -349,6 +356,19 @@ fn specs() -> Vec<Spec> {
             file: "",
         },
         Spec {
+            act: Act::Analysis,
+            key: "pid:27014:1797617990",
+            session: "codex:11872",
+            agent: "codex",
+            origin: Origin::Child,
+            title: "Analyze request timings",
+            command: "python -u analyze.py",
+            age: 6 * 60,
+            ended_ago: None,
+            tree: &[(27014, 0, "python.exe", "python -u analyze.py")],
+            file: "analysis.log",
+        },
+        Spec {
             act: Act::Crashed,
             key: "pid:20996:1797617600",
             session: "codex:11872",
@@ -368,6 +388,7 @@ fn specs() -> Vec<Spec> {
 pub fn snapshot(now: i64) -> Snapshot {
     let sessions = vec![
         Session {
+            thread: None,
             key: "claude:6120".into(),
             agent: "claude-code".into(),
             pid: Some(6120),
@@ -378,6 +399,7 @@ pub fn snapshot(now: i64) -> Snapshot {
             last_activity: Some(now - 41),
         },
         Session {
+            thread: None,
             key: "claude:9408".into(),
             agent: "claude-code".into(),
             pid: Some(9408),
@@ -388,6 +410,7 @@ pub fn snapshot(now: i64) -> Snapshot {
             last_activity: Some(now - 5 * 60),
         },
         Session {
+            thread: None,
             key: "codex:11872".into(),
             agent: "codex".into(),
             pid: Some(11872),
@@ -504,6 +527,13 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
     }
     lines.reverse();
     if spec.act == Act::Hung {
+        // The last count stays fixed as the demo clock moves forward.
+        lines.push(OutLine {
+            at: now - HUNG_FOR,
+            kind: Kind::Plain,
+            text: "worker 1: fetched 568/2310 wallets".into(),
+            source: 0,
+        });
         // The call it never came back from.
         lines.push(OutLine {
             at: now - HUNG_FOR,
@@ -729,7 +759,14 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
             transcript: spec.act == Act::Subagent,
         }]
     };
+    let mut progress = None;
+    for line in &lines {
+        if line.kind == Kind::Plain {
+            crate::progress::Progress::observe(&mut progress, &line.text, line.at, 0);
+        }
+    }
     JobView {
+        progress,
         key: spec.key.into(),
         session: Some(spec.session.into()),
         agent: spec.agent.into(),
@@ -756,6 +793,12 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         last_output,
         last_life,
         longest_gap: if spec.act == Act::Rounds { 600 } else { 0 },
+        interval: if spec.act == Act::Rounds {
+            Some(600)
+        } else {
+            None
+        },
+        next_check: None,
         stuck_after: if spec.act == Act::Rounds { 1800 } else { 600 },
         state,
         why,

@@ -254,9 +254,9 @@ fn origin_short(job: &JobView) -> String {
 fn advice(job: &JobView) -> Option<String> {
     Some(match job.state {
         State::Stuck if !job.conns.iter().all(|c| c.local) => {
-            "It is most likely waiting on a network call that has no timeout. Stop it (s) and run it again with a timeout, or give jobs like it a time limit (l).".into()
+            "Check the last checkpoint and any expected wait. A network request may be hanging. P asks the agent to investigate.".into()
         }
-        State::Stuck => "Stop it (s) if it should have finished, or give it a time limit (l) so the next one is caught sooner.".into(),
+        State::Stuck => "Check its schedule and latest checkpoint. Use I for an expected pause or P to ask the agent.".into(),
         State::Ghost => format!(
             "Nothing runs it, so there is nothing to stop. Tell the agent that task {} is gone, so it stops waiting for it.",
             job.task_id().unwrap_or("?")
@@ -564,12 +564,12 @@ impl App {
     /// trace; the others a one-line one.
     fn ward_list(&mut self, frame: &mut Frame, area: Rect) {
         let rows = self.rows();
-        if self.snap.sessions.is_empty() && self.snap.jobs.is_empty() {
+        if rows.is_empty() {
             let buf = frame.buffer_mut();
             let y = area.y + area.height / 3;
             let lines = [
                 (
-                    "No AI agent is running.",
+                    "No jobs in this view.",
                     Style::new().fg(W::WHITE).add_modifier(Modifier::BOLD),
                 ),
                 ("", Style::new()),
@@ -1020,6 +1020,7 @@ impl App {
         } else {
             hints.push(("enter", "open", Cmd::Open));
         }
+        hints.push(("p", "ping", Cmd::Ping));
         hints.push(("s", "stop", Cmd::Stop));
         hints.push(("l", "time limit", Cmd::Limit));
         if self.job().is_some_and(|j| alarming(j.state)) {
@@ -1034,7 +1035,7 @@ impl App {
             },
             Cmd::HideEnded,
         ));
-        hints.push(("v", "classic look", Cmd::Look));
+        hints.push(("v", "view", Cmd::Look));
         hints.push(("t", "pen", Cmd::Pen));
         hints.push(("?", "help", Cmd::Help));
         hints.push(("q", "quit", Cmd::Quit));

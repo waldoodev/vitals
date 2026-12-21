@@ -6,7 +6,7 @@
     {
       "name": "vitals",
       "source": "./",
-      "version": "0.1.0",
+      "version": "0.3.0",
       "author": { "name": "Waldoo" },
       "description": "Wakes Claude when a background job hangs, asks for input or keeps timing out, and gives it skills to check on jobs and fix them."
     }

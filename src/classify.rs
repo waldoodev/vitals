@@ -51,8 +51,8 @@ static TIMEOUT_SETTING: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RATE: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
-        r"(?i)(\b429\b|rate[ _-]?limit|too many requests|throttl|quota exceeded|exceeded (your|the) quota",
-        r"|overloaded|resource[ _]exhausted|\b529\b|slow ?down|retry-after)",
+        r"(?i)(\b(?:http(?:/[\d.]+)?|status|code|response)[ :=]+(?:429|529)\b|rate[ _-]?limit|too many requests|throttl|quota exceeded|exceeded (your|the) quota",
+        r"|overloaded|resource[ _]exhausted|slow ?down|retry-after)",
     ))
 });
 static RETRY: LazyLock<Regex> = LazyLock::new(|| {
@@ -210,6 +210,8 @@ mod tests {
 
     #[test]
     fn limits_and_overloads_are_rate_limits() {
+        assert_eq!(classify("item saved 429"), Kind::Plain);
+        assert_eq!(classify("529/1000"), Kind::Plain);
         for line in [
             "HTTP 429 Too Many Requests",
             "anthropic.RateLimitError: Error code: 429 - rate_limit_error",

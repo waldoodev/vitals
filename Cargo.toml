@@ -1,6 +1,6 @@
 [package]
 name = "vitals"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 description = "See every program your AI agents started, live: what is moving, what is stuck, what timed out, and what the agent only thinks is still running."
 license = "MIT"
@@ -20,6 +20,8 @@ regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tiktoken-rs = { version = "0.12.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

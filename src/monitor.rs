@@ -207,6 +207,8 @@ impl Origin {
 #[derive(Clone, Debug)]
 pub struct Session {
     pub key: String,
+    /// Native conversation identifier, never inferred from the directory.
+    pub thread: Option<String>,
     pub agent: String,
     pub pid: Option<u32>,
     pub title: String,
@@ -287,10 +289,17 @@ pub struct Job {
     pub seconds: VecDeque<Second>,
     pub minutes: VecDeque<Minute>,
     pub totals: Counts,
+    pub progress: Option<crate::progress::Progress>,
+    // Keep evidence even after the corresponding lines scroll out of memory.
+    earlier_errors: [usize; 3],
+    final_read: bool,
     pub last_output: Option<i64>,
     pub last_life: Option<i64>,
     /// The longest quiet stretch it came back from.
     pub longest_gap: i64,
+    pub interval: Option<i64>,
+    /// An explicit one-off sleep/check message observed in job output.
+    pub next_check: Option<i64>,
     pub first_seen: i64,
     pub state: State,
     pub why: String,
@@ -377,6 +386,7 @@ pub struct Monitor {
     open: HashMap<u32, Vec<PathBuf>>,
     exits: Exits,
     limits: Limits,
+    intervals: crate::cadence::Intervals,
     limits_stamp: Option<std::time::SystemTime>,
     pub ticks: u64,
     pub started: i64,
@@ -389,6 +399,7 @@ pub struct Monitor {
 impl Monitor {
     pub fn new(settings: Settings) -> Monitor {
         let limits = Limits::load(&settings.data_dir);
+        let intervals = crate::cadence::load(&settings.data_dir);
         Monitor {
             settings,
             procs: Procs::new(),
@@ -401,6 +412,7 @@ impl Monitor {
             open: HashMap::new(),
             exits: Exits::default(),
             limits,
+            intervals,
             limits_stamp: None,
             ticks: 0,
             started: util::now(),
@@ -468,6 +480,23 @@ impl Monitor {
         &self.limits
     }
 
+    pub fn set_interval(
+        &mut self,
+        key: &str,
+        started: i64,
+        interval: Option<i64>,
+    ) -> std::io::Result<()> {
+        if !self
+            .jobs
+            .iter()
+            .any(|j| j.key == key && j.started == started && j.ended.is_none() && !j.state.ended())
+        {
+            return Err(std::io::Error::other("job changed or ended"));
+        }
+        self.intervals = crate::cadence::set(&self.settings.data_dir, key, started, interval)?;
+        Ok(())
+    }
+
     /// Sets a limit and keeps it on disk.
     pub fn set_limit(
         &mut self,
@@ -487,6 +516,7 @@ impl Monitor {
         if self.ticks % 5 != 1 {
             return;
         }
+        self.intervals = crate::cadence::load(&self.settings.data_dir);
         let stamp = std::fs::metadata(crate::limits::file(&self.settings.data_dir))
             .and_then(|m| m.modified())
             .ok();
@@ -607,6 +637,7 @@ impl Monitor {
                 .unwrap_or_else(|| window.cwd.to_string_lossy().into_owned());
             sessions.push(Session {
                 key: key.clone(),
+                thread: Some(window.session_id.clone()),
                 agent: "claude-code".into(),
                 pid: Some(window.pid),
                 title,
@@ -974,6 +1005,7 @@ impl Monitor {
             let key = format!("{name}:{pid}");
             sessions.push(Session {
                 key: key.clone(),
+                thread: None,
                 agent: name.into(),
                 pid: Some(pid),
                 title: p
@@ -1224,12 +1256,122 @@ impl Monitor {
         }
 
         self.sessions = sessions;
+        // A terminal user can explicitly opt a command into monitoring too.
+        for p in self
+            .procs
+            .alive_list()
+            .filter(|p| p.pid != me && tracker(p) && !placed.contains(&p.pid))
+        {
+            if self.procs.ancestors(p.pid).iter().any(|id| {
+                agent_pids.contains(id)
+                    || placed.contains(id)
+                    || self.procs.get(*id).is_some_and(tracker)
+            }) {
+                continue;
+            }
+            let mut pids = vec![p.pid];
+            pids.extend(self.procs.descendants(p.pid));
+            if pids.contains(&me) {
+                continue;
+            }
+            let key = format!("terminal:{}:{}", p.pid, p.start);
+            self.sessions.push(Session {
+                key: key.clone(),
+                thread: None,
+                agent: "terminal".into(),
+                pid: Some(p.pid),
+                title: p
+                    .cwd
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Tracked command".into()),
+                cwd: p.cwd.clone(),
+                busy: None,
+                started: Some(p.start),
+                last_activity: None,
+            });
+            found.push(Found {
+                key: format!("pid:{}:{}", p.pid, p.start),
+                session: Some(key),
+                agent: "terminal".into(),
+                origin: Origin::Child,
+                title: util::short_command(&p.cmd),
+                command: p.cmd.clone(),
+                root: Some(p.pid),
+                main_pid: Some(p.pid),
+                pids,
+                started: p.start,
+                ended: None,
+                exit_code: None,
+                end_note: None,
+                believed_running: false,
+                believed_at: None,
+                output: None,
+                transcript: None,
+                by_agent: None,
+                orphan: false,
+                ghost_since: None,
+                agent_done: None,
+            });
+        }
         // An agent's `vitals wait` beside its job only watches: it is not
         // work, and its exit code says how the job went, not how it did.
         if !self.settings.show_helpers {
-            found.retain(|f| !is_vitals(&f.command) && !is_vitals(&f.title));
+            found.retain(|f| {
+                (!is_vitals(&f.command) && !is_vitals(&f.title))
+                    || f.pids
+                        .iter()
+                        .any(|pid| self.procs.get(*pid).is_some_and(tracker))
+            });
         }
+        self.group_codex(&mut found);
         found
+    }
+
+    fn group_codex(&mut self, found: &mut [Found]) {
+        let mut names = None;
+        let mut hosts = HashSet::new();
+        for job in found.iter_mut().filter(|j| j.agent == "codex") {
+            let mut ids = job
+                .pids
+                .iter()
+                .filter_map(|id| self.procs.get(*id)?.mark.as_ref()?.thread.as_deref());
+            let Some(id) = ids.next() else { continue };
+            if ids.any(|other| other != id) {
+                continue;
+            }
+            let key = format!("codex:{id}");
+            if let Some(host) = job.session.replace(key.clone()) {
+                hosts.insert(host);
+            }
+            if self.sessions.iter().any(|s| s.key == key) {
+                continue;
+            }
+            let cwd = job
+                .root
+                .and_then(|pid| self.procs.get(pid))
+                .and_then(|p| p.cwd.clone());
+            let title = names
+                .get_or_insert_with(crate::codex::titles)
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| crate::codex::fallback(id, cwd.as_deref()));
+            self.sessions.push(Session {
+                key,
+                thread: Some(id.to_owned()),
+                agent: "codex".into(),
+                pid: None,
+                title,
+                cwd,
+                busy: None,
+                started: None,
+                last_activity: None,
+            });
+        }
+        self.sessions.retain(|s| {
+            !hosts.contains(&s.key) || found.iter().any(|j| j.session.as_ref() == Some(&s.key))
+        });
     }
 
     /// The program a job is about: the deepest one that is not a shell.
@@ -1263,6 +1405,7 @@ impl Monitor {
             }
             match self.jobs.iter_mut().find(|j| j.key == f.key) {
                 Some(job) => {
+                    job.session.clone_from(&f.session);
                     job.pids = f.pids.clone();
                     job.main_pid = f.main_pid.or(job.main_pid);
                     job.root = f.root.or(job.root);
@@ -1339,9 +1482,14 @@ impl Monitor {
                         seconds: VecDeque::new(),
                         minutes: VecDeque::new(),
                         totals: Counts::default(),
+                        progress: None,
+                        earlier_errors: [0; 3],
+                        final_read: false,
                         last_output: None,
                         last_life: None,
                         longest_gap: 0,
+                        interval: None,
+                        next_check: None,
                         first_seen: now,
                         state: State::New,
                         why: "just found: watching it for a few seconds".into(),
@@ -1466,13 +1614,15 @@ impl Monitor {
 
     fn measure(&mut self, now: i64) {
         for job in &mut self.jobs {
-            let reports = is_vitals(&job.command);
-            if job.ended.is_some() && job.outputs.iter().all(|o| o.size > 0 || o.missing) {
-                // Read the last lines once more, then leave it.
-                if !job.seconds.is_empty() {
-                    continue;
-                }
+            let reports = is_vitals(&job.command)
+                && !job
+                    .pids
+                    .iter()
+                    .any(|id| self.procs.get(*id).is_some_and(tracker));
+            if job.ended.is_some() && job.final_read {
+                continue;
             }
+            job.final_read = job.ended.is_some();
             let mut second = Second {
                 at: now,
                 alive: !job.pids.is_empty(),
@@ -1481,7 +1631,13 @@ impl Monitor {
             let mut data_growth = 0u64;
             let first_look = job.seconds.is_empty();
             for (index, follow) in job.outputs.iter_mut().enumerate() {
-                let fresh = follow.poll(BACKLOG);
+                let mut fresh = follow.poll(BACKLOG);
+                if job.final_read
+                    && !follow.transcript
+                    && let Some(s) = follow.pending_text()
+                {
+                    fresh.lines.push(s);
+                }
                 if follow.binary {
                     data_growth += fresh.bytes;
                     continue;
@@ -1521,6 +1677,26 @@ impl Monitor {
                             Kind::Plain => {}
                         }
                     }
+                    if !reports && !follow.transcript && !old && !text.trim().is_empty() {
+                        // Backlog lines have no trustworthy per-line timestamp.
+                        job.next_check = if kind == Kind::Plain {
+                            crate::cadence::declared(&text).map(|s| now + s)
+                        } else {
+                            None
+                        };
+                    }
+                    if !reports && !follow.transcript && kind == Kind::Plain {
+                        crate::progress::Progress::observe(
+                            &mut job.progress,
+                            &text,
+                            if old {
+                                follow.modified.unwrap_or(now).min(now)
+                            } else {
+                                now
+                            },
+                            index,
+                        );
+                    }
                     job.lines.push_back(OutLine {
                         at: if old {
                             follow.modified.unwrap_or(now)
@@ -1532,9 +1708,23 @@ impl Monitor {
                         source: index.min(255) as u8,
                     });
                 }
+                if !job.final_read
+                    && !reports
+                    && !follow.transcript
+                    && let Some(s) = follow.pending_text()
+                {
+                    crate::progress::Progress::observe(&mut job.progress, &s, now, index);
+                }
             }
             while job.lines.len() > KEEP_LINES {
-                job.lines.pop_front();
+                if let Some(line) = job.lines.pop_front() {
+                    match line.kind {
+                        Kind::Timeout => job.earlier_errors[0] += 1,
+                        Kind::RateLimit => job.earlier_errors[1] += 1,
+                        Kind::Error if line.text.trim() != "[killed]" => job.earlier_errors[2] += 1,
+                        _ => {}
+                    }
+                }
             }
             // Programs that joined the job since the last look. A job that
             // only starts the same short commands again and again (`sleep
@@ -1591,6 +1781,20 @@ impl Monitor {
                     cpu += p.cpu;
                     io += p.io;
                     memory += p.memory;
+                    if tracker(p)
+                        && let Some(measured) =
+                            crate::track::read(&self.settings.data_dir, p.pid, p.start)
+                    {
+                        if let Some(sample) = &measured
+                            && job
+                                .progress
+                                .as_ref()
+                                .is_none_or(|old| old.changed_at < sample.changed_at)
+                        {
+                            job.last_life = Some(sample.changed_at);
+                        }
+                        job.progress = measured;
+                    }
                     if !repeated.contains(&p.cmd) {
                         work_cpu += p.cpu;
                     }
@@ -1756,6 +1960,7 @@ impl Monitor {
                 .limits
                 .for_job(&job.key, &job.command, &job.title)
                 .cloned();
+            job.interval = crate::cadence::get(&self.intervals, &job.key, job.started);
             let (state, why) = verdict(job, now, base_stuck);
             job.state = state;
             job.why = why;
@@ -1920,7 +2125,16 @@ impl Monitor {
 /// How long with no sign of life before a job counts as stuck: at least
 /// the base, and three times the longest quiet stretch it came back from.
 pub fn stuck_after(job: &Job, base: i64) -> i64 {
-    base.max((job.longest_gap * 3).min(4 * 3600))
+    let threshold = match job.interval {
+        Some(s) => base.max(s + crate::cadence::grace(s)),
+        None => base.max((job.longest_gap * 3).min(4 * 3600)),
+    };
+    match (job.next_check, job.last_life) {
+        (Some(due), Some(last)) if due > last => {
+            threshold.max(due - last + crate::cadence::grace(due - last))
+        }
+        _ => threshold,
+    }
 }
 
 /// A wait loop waits for something. While another job of its session still
@@ -2067,7 +2281,7 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
         // Stopped on purpose: how it went up to then is news, not a warning.
         let stopped_on_purpose = stopped_by.is_some();
         if !subagent && !foreground {
-            let (mut timeouts, mut limits, mut errors) = (0, 0, 0);
+            let [mut timeouts, mut limits, mut errors] = job.earlier_errors;
             let mut first: Option<&OutLine> = None;
             for line in &job.lines {
                 // Claude Code's own mark when a task is stopped.
@@ -2148,7 +2362,9 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
     let silence = now - last_life;
     let threshold = stuck_after(job, base_stuck);
     let remote: Vec<&Conn> = job.conns.iter().filter(|c| !c.local).collect();
-    let orphan = if job.orphan {
+    let orphan = if job.orphan && job.agent == "codex" && job.session.is_some() {
+        " Running independently of the original shell."
+    } else if job.orphan {
         " Its agent has gone, so nobody is waiting for it."
     } else {
         ""
@@ -2186,7 +2402,21 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
             ),
         );
     }
-    if silence >= threshold && !serving {
+    // A job discovered halfway through a pause may have started hours
+    // earlier. Process age alone is not a measurement of idle time.
+    let opaque = !job.seen_life
+        && job.last_output.is_none()
+        && job.longest_gap == 0
+        && job.outputs.is_empty()
+        && job.sleeping.is_none()
+        && job.looping.is_none()
+        && remote.is_empty();
+    let observed_silence = if opaque {
+        silence.min((now - job.first_seen).max(0))
+    } else {
+        silence
+    };
+    if observed_silence >= threshold && !serving {
         if let Some(l) = &job.looping {
             return (
                 State::Stuck,
@@ -2215,7 +2445,10 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
         };
         return (
             State::Stuck,
-            format!("{what} for {}.{net}{left}{orphan}", util::dur(silence)),
+            format!(
+                "{what} for {}.{net}{left}{orphan}",
+                util::dur(observed_silence)
+            ),
         );
     }
     if let Some(limit) = &job.limit {
@@ -2364,6 +2597,31 @@ fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
             ),
         );
     }
+    if let Some(seconds) = job
+        .interval
+        .or_else(|| job.next_check.map(|t| (t - last_life).max(0)))
+    {
+        let left = threshold - observed_silence;
+        if left > 0 && seconds > 0 {
+            return (
+                State::Quiet,
+                format!(
+                    "Expected pause up to {}. Inactivity warning in {} if still quiet.",
+                    util::short_dur(seconds),
+                    util::dur(left)
+                ),
+            );
+        }
+    }
+    if opaque && silence > observed_silence {
+        return (
+            State::Quiet,
+            format!(
+                "No output visible. Watching for {}. Set an expected interval if this job sleeps.",
+                util::dur(observed_silence)
+            ),
+        );
+    }
     if let Some(l) = &job.looping {
         return (
             State::Quiet,
@@ -2497,6 +2755,22 @@ fn recent_between(job: &Job, from: i64, to: i64) -> Minute {
         }
     }
     sum
+}
+
+fn tracker(p: &crate::procs::Proc) -> bool {
+    if !matches!(
+        p.name.to_ascii_lowercase().as_str(),
+        "vitals" | "vitals.exe"
+    ) {
+        return false;
+    }
+    let cmd = p.cmd.trim_start();
+    let args = if let Some(quoted) = cmd.strip_prefix('"') {
+        quoted.split_once('"')
+    } else {
+        cmd.split_once(char::is_whitespace)
+    };
+    args.and_then(|(_, rest)| rest.split_whitespace().next()) == Some("track")
 }
 
 /// A command that runs vitals itself, like `vitals watch` or `vitals wait`.
@@ -2636,6 +2910,9 @@ fn worth_following(path: &Path) -> bool {
         "/appdata/local/microsoft/",
         "/.git/",
         "/.claude/projects/",
+        "/.codex/",
+        "/daemon.stderr.log",
+        "/daemon.stdout.log",
         "/__pycache__/",
         "/node_modules/.cache/",
         "/proc/",
@@ -2696,6 +2973,137 @@ fn rank_file(path: &Path) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_monitor(dir: &Path) -> Monitor {
+        let mut settings = Settings::standard();
+        settings.claude_dir = None;
+        settings.data_dir = dir.to_owned();
+        let mut m = Monitor::new(settings);
+        m.procs = Procs::from_list(Vec::new());
+        m
+    }
+
+    #[test]
+    fn terminal_errors_count_even_after_scrolling_or_exit() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = test_monitor(dir.path());
+        let t = util::now();
+        let path = dir.path().join("batch.log");
+        let mut out = std::fs::File::create(&path).unwrap();
+        writeln!(out, "Starting batch").unwrap();
+        let mut j = job(t);
+        j.outputs.push(Follow::new(path));
+        m.jobs.push(j);
+        m.measure(t);
+        writeln!(
+            out,
+            "curl: (28) Connection timed out\n{}",
+            "item saved\n".repeat(3200)
+        )
+        .unwrap();
+        writeln!(out, "6,400 of 10,000 rows").unwrap();
+        m.measure(t + 2);
+        assert_eq!(m.jobs[0].progress.as_ref().unwrap().percent, 64);
+        write!(out, "curl: (28) Connection timed out").unwrap();
+        let j = &mut m.jobs[0];
+        j.ended = Some(t + 3);
+        j.exit_code = Some(0);
+        m.measure(t + 3);
+        m.measure(t + 4);
+        let (state, why) = verdict(&m.jobs[0], t + 4, 600);
+        assert_eq!(state, State::Flawed);
+        assert!(why.contains("2 timeouts"), "{why}");
+    }
+
+    #[test]
+    fn codex_log_is_not_a_job_log() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "daemon.stderr.log",
+            ".codex/diagnostics.log",
+            "analysis.log",
+        ] {
+            let p = dir.path().join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "hello").unwrap();
+            assert_eq!(worth_following(&p), name == "analysis.log");
+        }
+    }
+
+    #[test]
+    fn two_threads_in_one_working_directory_stay_separate() {
+        use crate::procs::fake;
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = test_monitor(dir.path());
+        let now = 1_000_000;
+        let mut ps = vec![fake(50, None, "codex", "codex", now - 180)];
+        for (pid, n) in [(51, 1), (52, 2), (53, 1)] {
+            let mut p = fake(pid, Some(50), "python", "python batch.py", now - 120);
+            p.cwd = Some(dir.path().into());
+            p.mark = agents::mark_of(&[format!(
+                "CODEX_THREAD_ID=12345678-9abc-4567-8123-45678901234{n}"
+            )]);
+            ps.push(p);
+        }
+        m.procs = Procs::from_list(ps);
+        let jobs = m.discover(now);
+        assert_eq!(jobs.len(), 3);
+        assert_eq!(m.sessions.len(), 2);
+        let owner = |pid| {
+            jobs.iter()
+                .find(|j| j.root == Some(pid))
+                .unwrap()
+                .session
+                .clone()
+        };
+        assert_eq!(owner(51), owner(53));
+        assert_ne!(owner(51), owner(52));
+    }
+
+    #[test]
+    fn a_tracked_terminal_job_gets_its_own_progress() {
+        use crate::procs::fake;
+        assert!(!tracker(&fake(2, None, "vitals", "vitals wait track", 0)));
+        assert!(tracker(&fake(
+            2,
+            None,
+            "vitals.exe",
+            r#""C:\My Tools\vitals.exe" track -- python batch.py"#,
+            0
+        )));
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = test_monitor(dir.path());
+        let now = util::now();
+        let p = fake(
+            413,
+            None,
+            "vitals",
+            "vitals track -- python batch.py",
+            now - 20,
+        );
+        m.procs = Procs::from_list(vec![p]);
+        let jobs = m.discover(now);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].agent, "terminal");
+        let mut j = job(now);
+        j.pids = vec![413];
+        m.jobs.push(j);
+        crate::store::write_json(
+            &dir.path().join("progress/413.json"),
+            &crate::progress::Progress::from_counts(4, 5, now, 0),
+        )
+        .unwrap();
+        m.measure(now);
+        assert_eq!(m.jobs[0].progress.as_ref().unwrap().percent, 80);
+        crate::store::write_json(
+            &dir.path().join("progress/413.json"),
+            &None::<crate::progress::Progress>,
+        )
+        .unwrap();
+        m.measure(now + 1);
+        assert!(m.jobs[0].progress.is_none());
+    }
 
     /// Malwarebytes keeps its log open in every PowerShell: on this computer
     /// it was the only "output" vitals found for an Antigravity job.
@@ -2780,9 +3188,14 @@ mod tests {
             seconds: VecDeque::new(),
             minutes: VecDeque::new(),
             totals: Counts::default(),
+            progress: None,
+            earlier_errors: [0; 3],
+            final_read: false,
             last_output: None,
             last_life: None,
             longest_gap: 0,
+            interval: None,
+            next_check: None,
             first_seen: now - 100,
             state: State::New,
             why: String::new(),
@@ -2901,6 +3314,7 @@ mod tests {
         let now = 1_000_000;
         let codex = Some(Mark {
             agent: "codex",
+            thread: None,
             agent_pid: None,
         });
         // Its parent (pid 9) is gone.
@@ -3273,6 +3687,37 @@ mod tests {
         assert_eq!(state, State::Stuck);
         assert!(why.contains("13h 02m"), "{why}");
         assert!(why.contains("no timeout"), "{why}");
+    }
+
+    #[test]
+    fn a_scheduled_monitor_gets_a_bounded_quiet_window() {
+        let now = 100000;
+        let mut j = job(now);
+        j.seen_life = true;
+        j.last_life = Some(now - 1200);
+        j.last_output = Some(now - 1200);
+        assert_eq!(verdict(&j, now, 600).0, State::Stuck);
+        j.interval = Some(3600);
+        assert_eq!(verdict(&j, now, 600).0, State::Quiet);
+        j.prompt = Some("Proceed? [y/N]".into());
+        assert_eq!(verdict(&j, now, 600).0, State::Asking);
+        j.prompt = None;
+        assert_eq!(verdict(&j, now + 2700, 600).0, State::Stuck);
+        j.interval = None;
+        j.next_check = Some(now + 2400);
+        assert_eq!(verdict(&j, now, 600).0, State::Quiet);
+        assert_eq!(verdict(&j, now + 2700, 600).0, State::Stuck);
+    }
+
+    #[test]
+    fn cannot_infer_a_stall_from_an_opaque_process_age_alone() {
+        let now = 100000;
+        let mut j = job(now);
+        j.seen_life = false;
+        j.last_life = Some(now - 7200);
+        j.first_seen = now - 10;
+        assert_eq!(verdict(&j, now, 600).0, State::Quiet);
+        assert_eq!(verdict(&j, now + 600, 600).0, State::Stuck);
     }
 
     #[test]

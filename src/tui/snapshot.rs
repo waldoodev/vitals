@@ -176,7 +176,7 @@ fn css(color: Color, fallback: &str) -> String {
 fn to_html(buffer: &Buffer, look: Look) -> String {
     let (page, text) = match look {
         Look::Monitor => ("#040706", "#cde4dc"),
-        Look::Classic => ("#0e1016", "#e2e6ee"),
+        Look::Sessions | Look::Classic => ("#0e1016", "#e2e6ee"),
     };
     let area = buffer.area;
     let mut html = format!(
@@ -235,6 +235,342 @@ mod tests {
 
     fn demo() -> Snapshot {
         crate::demo::snapshot(AT)
+    }
+
+    #[test]
+    fn running_shows_only_sessions_with_live_jobs_even_when_the_agent_is_idle() {
+        let mut s = demo();
+        let idle = &s.sessions[1];
+        assert_eq!(idle.busy, Some(false));
+        let keep = idle.key.clone();
+        s.jobs.retain(|j| {
+            j.session.as_ref() == Some(&keep) || matches!(j.state, super::super::State::Died)
+        });
+        let text = snapshot_text(
+            Look::Sessions,
+            Pen::Line,
+            s.clone(),
+            112,
+            23,
+            "",
+            AT * 1000,
+            true,
+        );
+        assert!(
+            text.contains("1 session ") && text.contains("shop-redesign"),
+            "{text}"
+        );
+        for hidden in ["market-research", "api-server", "GHOST", "pytest"] {
+            assert!(!text.contains(hidden), "{text}");
+        }
+        let history = snapshot_text(Look::Sessions, Pen::Line, s, 112, 23, "H", AT * 1000, true);
+        assert!(history.contains("pytest") && history.contains("DIED"));
+    }
+
+    #[test]
+    fn no_active_jobs_does_not_hide_unresolved_failures() {
+        use super::super::{Filter, State};
+        let mut app = App::new(Look::Sessions, true);
+        let mut s = demo();
+        s.jobs
+            .retain(|j| matches!(j.state, State::Died | State::Ghost));
+        let text = snapshot_text(
+            Look::Sessions,
+            Pen::Line,
+            s.clone(),
+            102,
+            20,
+            "",
+            AT * 1000,
+            true,
+        );
+        assert!(text.contains("No jobs running") && text.contains("Attention 2"));
+        assert!(!text.contains("Ping (P)") && !text.contains("shop-redesign"));
+        app.update(s);
+        app.key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.selected.is_none() && app.rows().is_empty());
+        app.key(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(app.filter, Filter::NeedYou);
+        assert_eq!(app.job().unwrap().state, State::Ghost);
+        app.key(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert_eq!(app.job().unwrap().state, State::Died);
+        app.key(KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(app.filter, Filter::Running);
+        assert!(app.selected.is_none());
+    }
+
+    #[test]
+    fn session_focus_expires_when_its_last_job_ends() {
+        use super::super::State;
+        let mut app = App::new(Look::Sessions, true);
+        app.update(demo());
+        let mut terminal = Terminal::new(TestBackend::new(104, 24)).unwrap();
+        press(&mut app, &mut terminal, " ");
+        let key = app.focused_session().unwrap().key.clone();
+        let mut s = demo();
+        for j in s
+            .jobs
+            .iter_mut()
+            .filter(|j| j.session.as_ref() == Some(&key))
+        {
+            j.state = State::Done;
+            j.ended = Some(AT);
+        }
+        app.update(s);
+        assert!(app.focused_session().is_none());
+        assert_ne!(app.job().unwrap().session.as_ref(), Some(&key));
+        app.update(Snapshot::default());
+        assert!(app.selected.is_none() && app.folded.is_empty());
+        app.update(demo());
+        assert_eq!(app.job().unwrap().state, State::Stuck);
+    }
+
+    #[test]
+    fn issue_summary_opens_the_exact_job_without_sending_or_stopping() {
+        use super::super::{Hit, MouseButton, MouseEventKind, State};
+        let mut app = App::new(Look::Sessions, true);
+        app.update(demo());
+        let mut terminal = Terminal::new(TestBackend::new(120, 25)).unwrap();
+        press(&mut app, &mut terminal, " ");
+        draw(&mut app, &mut terminal);
+        let target = app
+            .snap
+            .jobs
+            .iter()
+            .find(|j| j.state == State::Timeouts)
+            .unwrap();
+        let rect = app
+            .zones
+            .iter()
+            .find(|(_, hit)| *hit == Hit::Issue(target.key.clone()))
+            .unwrap()
+            .0;
+        app.mouse(MouseEventKind::Down(MouseButton::Left), rect.x, rect.y);
+        assert_eq!(app.job().unwrap().state, State::Timeouts);
+        assert!(app.folded.is_empty() && app.asks.is_empty() && app.delivery.is_none());
+    }
+
+    #[test]
+    fn sessions_counts_and_navigation() {
+        let mut app = App::new(Look::Sessions, true);
+        app.update(demo());
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let text = snapshot_text(
+            Look::Sessions,
+            Pen::Line,
+            demo(),
+            100,
+            24,
+            "",
+            AT * 1000,
+            true,
+        );
+        for label in [
+            "SESSION / JOB",
+            "Claude Code",
+            "Codex",
+            "%",
+            "Ping (P)",
+            "STUCK",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+        let before = app.job_order().len();
+        press(&mut app, &mut terminal, " ");
+        assert!(app.job_order().len() < before);
+        press(&mut app, &mut terminal, "a");
+        assert_eq!(app.job_order().len(), before);
+        app.key(KeyCode::Tab, KeyModifiers::NONE);
+        assert!(app.focused_session().is_some());
+        press(&mut app, &mut terminal, "p2");
+        assert!(!app.repair);
+        assert!(
+            app.draft
+                .as_ref()
+                .unwrap()
+                .message(false)
+                .contains("session check")
+        );
+    }
+
+    #[test]
+    fn ping_is_preview_first_and_demo_never_sends() {
+        let mut app = App::new(Look::Sessions, true);
+        app.update(demo());
+        let mut terminal = Terminal::new(TestBackend::new(90, 25)).unwrap();
+        press(&mut app, &mut terminal, "p");
+        assert!(app.delivery.is_none() && !app.repair);
+        assert!(
+            app.draft
+                .as_ref()
+                .unwrap()
+                .message(false)
+                .contains("Read only")
+        );
+        press(&mut app, &mut terminal, "2\n");
+        assert!(app.repair);
+        assert!(app.draft.is_none() && app.delivery.is_none());
+        assert!(app.note.unwrap().0.contains("Nothing sent"));
+    }
+
+    #[test]
+    fn a_detached_claude_job_is_copy_only_even_with_a_matched_title() {
+        let mut s = demo();
+        let j = s
+            .jobs
+            .iter_mut()
+            .find(|j| j.agent == "claude-code")
+            .unwrap();
+        j.origin = crate::monitor::Origin::Detached;
+        let key = j.key.clone();
+        let owner = s
+            .sessions
+            .iter_mut()
+            .find(|x| Some(&x.key) == j.session.as_ref())
+            .unwrap();
+        owner.thread = Some("00000000-0000-4000-8000-0123456789ab".into());
+        let draft = crate::ping::Draft::new(&s, &key).unwrap();
+        assert!(draft.thread.is_none());
+        assert!(!draft.connected());
+    }
+
+    #[test]
+    fn ping_never_follows_the_selection_to_a_different_thread() {
+        let mut s = demo();
+        let j = &s.jobs[0];
+        let skey = j.session.clone();
+        let d = crate::ping::Draft::new(&s, &j.key).unwrap();
+        assert!(d.matches(&s));
+        let ended = s.jobs[0].ended;
+        s.jobs[0].ended = Some(s.at + 1);
+        assert!(!d.matches(&s));
+        s.jobs[0].ended = ended;
+        s.sessions
+            .iter_mut()
+            .find(|x| Some(&x.key) == skey.as_ref())
+            .unwrap()
+            .thread = Some("different".into());
+        assert!(!d.matches(&s));
+        s.jobs.clear();
+        assert!(!d.matches(&s));
+    }
+
+    #[test]
+    fn a_long_session_keeps_the_owner_and_last_job_in_view() {
+        let mut s = demo();
+        let template = s.jobs.remove(0);
+        s.jobs = (0..20)
+            .map(|i| {
+                let mut j = template.clone();
+                j.key = format!("job-{i}");
+                j.tree.clear();
+                j.title = format!("worker-{i}");
+                j
+            })
+            .collect();
+        let text = snapshot_text(
+            Look::Sessions,
+            Pen::Line,
+            s,
+            90,
+            14,
+            "JJJJJJJJJJJJJJJJJJJJ",
+            AT * 1000,
+            true,
+        );
+        assert!(
+            text.contains("Claude Code") && text.contains("market-research"),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|l| l.contains("worker-19") && l.contains("▶")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn stopped_counter_appears_in_attention_until_acknowledged() {
+        use super::super::Filter;
+        let mut s = demo();
+        s.jobs.retain(|j| j.command.contains("analyze.py"));
+        let j = s.jobs.first_mut().unwrap();
+        j.progress.as_mut().unwrap().changed_at = AT - 1000;
+        j.last_output = Some(AT);
+        let mut app = App::new(Look::Sessions, true);
+        app.update(s.clone());
+        app.set_filter(Filter::NeedYou);
+        assert_eq!(app.job_order().len(), 1);
+        s.jobs[0].dismissed = true;
+        app.update(s);
+        assert!(app.job_order().is_empty());
+        app.set_filter(Filter::Running);
+        assert!(app.job().is_some());
+    }
+
+    #[test]
+    fn interval_is_explicit_bound_to_the_run_and_cannot_stop_it() {
+        let mut app = App::new(Look::Sessions, true);
+        app.update(demo());
+        let mut terminal = Terminal::new(TestBackend::new(110, 25)).unwrap();
+        let j = app.job().unwrap();
+        let id = j.key.clone();
+        let start = j.started;
+        press(&mut app, &mut terminal, "iLLLLL\x1b");
+        assert!(app.asks.is_empty());
+        press(&mut app, &mut terminal, "iLLLLL\n");
+        assert!(
+            matches!(app.asks.as_slice(), [super::super::Ask::Interval(k,t,Some(3600))] if k==&id && *t==start)
+        );
+        app.asks.clear();
+        press(&mut app, &mut terminal, "iLLLLL");
+        let mut s = demo();
+        s.jobs.iter_mut().find(|j| j.key == id).unwrap().started += 1;
+        app.update(s);
+        press(&mut app, &mut terminal, "\n");
+        assert!(app.asks.is_empty());
+    }
+
+    #[test]
+    fn savings_is_a_local_comparison_only() {
+        let text = snapshot_text(
+            Look::Sessions,
+            Pen::Line,
+            demo(),
+            110,
+            22,
+            "bLL",
+            AT * 1000,
+            true,
+        );
+        assert!(
+            text.contains("5 log reads") && text.contains("Actual billing unknown"),
+            "{text}"
+        );
+        let mut s = demo();
+        for j in &mut s.jobs {
+            j.lines.clear();
+        }
+        let text = snapshot_text(Look::Sessions, Pen::Line, s, 110, 22, "$", AT * 1000, true);
+        assert!(text.contains("Savings unknown") && !text.contains("fewer input tokens"));
+    }
+
+    #[test]
+    fn sessions_fit_narrow_windows() {
+        for (w, h) in [(1, 1), (37, 6), (40, 12), (62, 19), (80, 24), (140, 38)] {
+            for keys in ["", "p", "p2", "J", " "] {
+                let _ = snapshot_text(
+                    Look::Sessions,
+                    Pen::Line,
+                    demo(),
+                    w,
+                    h,
+                    keys,
+                    AT * 1000,
+                    true,
+                );
+            }
+        }
     }
 
     fn app_after(keys: &str) -> App {
@@ -425,7 +761,7 @@ mod tests {
     #[test]
     fn v_switches_the_look() {
         let text = snapshot_text(
-            Look::Monitor,
+            Look::Sessions,
             Pen::Line,
             demo(),
             150,

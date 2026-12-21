@@ -58,7 +58,7 @@ fn on(color: Color) -> Style {
 }
 
 /// A job in a few words, for the list and the box on top.
-fn reading(job: &JobView, now: i64) -> (String, Color) {
+pub(super) fn reading(job: &JobView, now: i64) -> (String, Color) {
     let silent = job.silence(now);
     let five = job.recent(300);
     match job.state {
@@ -201,7 +201,15 @@ fn section(buf: &mut Buffer, x: u16, y: u16, right: u16, label: &str, color: Col
 }
 
 /// The bars of a job's last seconds, one a column, oldest on the left.
-fn bars(buf: &mut Buffer, x: u16, y: u16, width: u16, job: &JobView, now: i64, bg: Color) {
+pub(super) fn bars(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    width: u16,
+    job: &JobView,
+    now: i64,
+    bg: Color,
+) {
     let end = job.ended.unwrap_or(now);
     let ended = job.ended.is_some();
     for (i, tick) in trace::ticks(&job.seconds, end, width as usize)
@@ -467,7 +475,7 @@ fn numbers(buf: &mut Buffer, x: u16, y: u16, right: u16, job: &JobView, now: i64
 fn advice(job: &JobView) -> Option<&'static str> {
     Some(match job.state {
         State::Stuck => {
-            "It is most likely waiting on a call with no timeout. Stop it (S) and run it again, or give it a time limit (L)."
+            "Check the last checkpoint and expected pause. I sets the interval. P asks the agent to investigate."
         }
         State::Ghost => {
             "Nothing runs it, so there is nothing to stop. Tell the agent the task is gone, so it stops waiting for it."
@@ -847,7 +855,7 @@ impl App {
             } else if self.filter != Filter::All {
                 "No jobs here. F shows the others."
             } else {
-                "No AI agent is running."
+                "No jobs running."
             };
             put(buf, inner.x + 1, list.y, right, text, on(DIM));
             return;
@@ -1532,6 +1540,7 @@ impl App {
         } else {
             buttons.push(("Output".to_string(), "Enter", CYAN, Cmd::Open));
         }
+        buttons.push(("Ping".to_string(), "P", CYAN, Cmd::Ping));
         buttons.push(("Stop".to_string(), "S", RED, Cmd::Stop));
         buttons.push(("Time limit".to_string(), "L", YELLOW, Cmd::Limit));
         if self.job().is_some_and(|j| alarming(j.state)) {

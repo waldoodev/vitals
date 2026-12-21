@@ -90,6 +90,9 @@ fn program(proc: &Proc) -> String {
 /// Which agent a program is, if it is one.
 pub fn agent_of(proc: &Proc) -> Option<&'static str> {
     let name = program(proc);
+    if name == "codex" && proc.cmd.contains("app-server proxy") {
+        return None;
+    }
     let cmd = proc.cmd.to_ascii_lowercase().replace('\\', "/");
     for spec in SPECS {
         if spec.programs.contains(&name.as_str()) {
@@ -117,7 +120,7 @@ pub fn is_helper(proc: &Proc) -> bool {
     // starts as its own machinery (a watcher waits for changes for days).
     if matches!(
         name.as_str(),
-        "conhost" | "openconsole" | "csrss" | "undone"
+        "conhost" | "openconsole" | "csrss" | "undone" | "codex-code-mode-host"
     ) {
         return true;
     }
@@ -130,6 +133,7 @@ pub fn is_helper(proc: &Proc) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
     pub agent: &'static str,
+    pub thread: Option<String>,
     /// The agent's own process number, where the mark gives it.
     pub agent_pid: Option<u32>,
 }
@@ -166,11 +170,16 @@ pub fn mark_of<S: AsRef<std::ffi::OsStr>>(env: &[S]) -> Option<Mark> {
     let mark = |agent| {
         Some(Mark {
             agent,
+            thread: None,
             agent_pid: None,
         })
     };
-    if get("CODEX_THREAD_ID").is_some() || get("CODEX_SESSION_ID").is_some() {
-        return mark("codex");
+    if let Some(id) = get("CODEX_THREAD_ID").or_else(|| get("CODEX_SESSION_ID")) {
+        return Some(Mark {
+            agent: "codex",
+            agent_pid: None,
+            thread: crate::codex::valid_id(id).then(|| id.to_owned()),
+        });
     }
     if get("ANTIGRAVITY_AGENT").is_some() || get("ANTIGRAVITY_CONVERSATION_ID").is_some() {
         return mark("antigravity");
@@ -182,6 +191,7 @@ pub fn mark_of<S: AsRef<std::ffi::OsStr>>(env: &[S]) -> Option<Mark> {
     if get("CLAUDECODE").is_some() || named.as_deref().is_some_and(|v| v.starts_with("claude")) {
         return Some(Mark {
             agent: "claude-code",
+            thread: None,
             agent_pid: get("CLAUDE_PID").and_then(|p| p.parse().ok()),
         });
     }
@@ -190,6 +200,7 @@ pub fn mark_of<S: AsRef<std::ffi::OsStr>>(env: &[S]) -> Option<Mark> {
     let first = name.split(['_', ' ', '/']).next().unwrap_or("");
     SPECS.iter().find(|s| s.name == first).map(|s| Mark {
         agent: s.name,
+        thread: None,
         agent_pid: None,
     })
 }

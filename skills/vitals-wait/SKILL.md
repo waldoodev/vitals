@@ -9,15 +9,17 @@ Checking on a job yourself (sleep, read its output, again) costs a turn each tim
 
 ## Steps
 
+For a new long batch job that prints counters only to the console, use `vitals track -- python -u analyze.py` in place of the plain Python launch. This passes stdout and stderr through and shares numeric progress locally. If the job already has readable progress logs, launch it normally. Never rerun an existing job just to add tracking.
+
 1. Start the job in the background as usual and note its task id (Claude Code says "Command running in background with ID: b...").
 2. Start `vitals wait <task id>` in the background too (Claude Code: Bash with `run_in_background`). Then go on with other work, or end your turn. You get one notice when it returns.
    - Where you cannot run things in the background: `vitals wait <job> --timeout 10m` in the foreground. It returns as soon as something happens, or after 10 minutes with how the job is doing. If it is still fine, run it again.
    - No task id? Use words from the job's command or title, or its process number: `vitals wait slow-sync.sh`. A "session ID" from Codex or another agent's own terminal is not one Vitals knows. `vitals list` shows the keys it does know.
 3. Read the first line it prints, `STATE: title - why`, and act:
-   - `DONE`: finished fine, for sure (exit code 0, or reported completed). If the line says Vitals can't see the job's output (jobs of agents other than Claude Code), read the output once for errors or timeouts before you call it a full success.
+   - `DONE` means a successful exit or a reported completion with no known issue in available output. Check the actual result if output was hidden.
    - `CHECK`: says it finished, but its output had timeouts or errors. Look at the results before you call it a success.
    - `DIED`: failed. The line holds the last error.
-   - `STUCK`, `ASKING`, `TIMEOUT`, `OVER`, `LEFT`, `GHOST`: something needs fixing. Use the vitals-fix skill.
+   - For `STUCK`, `ASKING`, `TIMEOUT`, `OVER`, `LEFT` or `GHOST`, investigate first. Check for scheduled pauses and moving checkpoints. Use the vitals-fix skill.
    - `STOPPED`: stopped on purpose (from vitals, by an agent, by its time limit). `ENDED`: ended, how is not known: look at its output once.
 
 Exit codes: 0 DONE, 1 any other state it woke for, 3 no job matches (it waits 20 s for a new job to show up), 4 `--timeout` reached while the job still runs.

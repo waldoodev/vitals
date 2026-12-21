@@ -21,7 +21,7 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
     /// How the window looks.
-    #[arg(long, value_enum, default_value_t = Look::Classic, global = true)]
+    #[arg(long, value_enum, default_value_t = Look::Sessions, global = true)]
     look: Look,
     /// What the traces are drawn with (t switches in the window).
     #[arg(long, value_enum, default_value_t = Pen::Line, global = true)]
@@ -37,6 +37,32 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Compare recent output to one compact status, locally. No AI calls.
+    Savings {
+        /// Job key, PID, or unique text. Optional in the demo.
+        #[arg(required_unless_present = "demo")]
+        job: Option<String>,
+        /// Use only synthetic data.
+        #[arg(long)]
+        demo: bool,
+        /// Model this many reads of the same sample.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=10000))]
+        checks: u32,
+        /// Optional input price in USD per million tokens.
+        #[arg(long, value_parser = crate::savings::price)]
+        usd_per_million: Option<f64>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// MCP stdio channel for opt-in pings to a running Claude Code session.
+    Channel,
+    /// List loaded sessions on the existing local Codex app server.
+    CodexSessions,
+    /// Run a program, passing through its output and sharing only progress counters.
+    Track {
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<std::ffi::OsString>,
+    },
     /// The window with made-up jobs, to see what it does.
     Demo,
     /// Every agent and job, once, as text.
@@ -180,8 +206,95 @@ pub fn run() -> i32 {
     }
     settings.show_helpers = cli.helpers;
     match cli.command {
+        Some(Command::Channel) => crate::ping::channel(),
+        Some(Command::Track { command }) => crate::track::run(command),
+        Some(Command::CodexSessions) => match crate::codex::loaded() {
+            Ok(sessions) => {
+                println!("{} loaded Codex sessions", sessions.len());
+                for s in sessions {
+                    println!(
+                        "{}   {}   {}",
+                        s.key,
+                        if s.busy == Some(true) {
+                            "working"
+                        } else {
+                            "idle"
+                        },
+                        s.title
+                    );
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("vitals: {e}");
+                1
+            }
+        },
         None => window(settings, cli.look, cli.pen, false),
         Some(Command::Demo) => window(settings, cli.look, cli.pen, true),
+        Some(Command::Savings {
+            job,
+            demo,
+            checks,
+            usd_per_million,
+            json,
+        }) => {
+            let (snap, key) = if demo {
+                let snap = crate::demo::snapshot(1797641320);
+                let wanted = job.as_deref().unwrap_or("analyze.py");
+                let mut hits = snap.jobs.iter().filter(|j| {
+                    j.key == wanted || j.command.contains(wanted) || j.title.contains(wanted)
+                });
+                let key = hits
+                    .next()
+                    .map(|j| j.key.clone())
+                    .filter(|_| hits.next().is_none());
+                (snap, key)
+            } else {
+                let monitor = look_twice(settings);
+                let key = match find(&monitor.jobs, job.as_deref().unwrap_or_default()) {
+                    Ok(j) => Some(j.key.clone()),
+                    Err(msg) => {
+                        eprintln!("vitals: {msg}");
+                        return 3;
+                    }
+                };
+                (monitor.view(util::now()), key)
+            };
+            let Some(j) = snap.jobs.iter().find(|j| Some(&j.key) == key.as_ref()) else {
+                eprintln!("vitals: choose a unique job");
+                return 3;
+            };
+            let Some(sample) = crate::savings::Sample::from_job(j) else {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({"available":false,"reason":"No usable output sample"})
+                    )
+                } else {
+                    println!("No usable output sample. Savings unknown.")
+                }
+                return 0;
+            };
+            let r = sample.compare(
+                checks as usize,
+                usd_per_million.or_else(crate::savings::configured_price),
+            );
+            if json {
+                println!("{}", serde_json::json!(r))
+            } else {
+                println!(
+                    "{} log lines · {} tokens × {checks} reads · one status {} tokens ({})",
+                    sample.lines, sample.log_tokens, sample.status_tokens, r.encoding
+                );
+                println!("{} · {} fewer polls", r.description(), r.fewer_polls);
+                if let Some(cost) = r.cost() {
+                    println!("{cost}")
+                }
+                println!("{}", r.basis);
+            }
+            0
+        }
         Some(Command::List { json }) => list(settings, json),
         Some(Command::Wait {
             job,
@@ -275,6 +388,9 @@ fn list(settings: Settings, json: bool) -> i32 {
                     "title": j.title,
                     "command": j.command,
                     "state": j.state.tag(),
+                    "progress": j.progress,
+                    "expected_interval_seconds": j.interval,
+                    "next_check_at": j.next_check,
                     "why": j.why,
                     "started": j.started,
                     "ended": j.ended,
@@ -310,6 +426,9 @@ fn list(settings: Settings, json: bool) -> i32 {
             util::dur(now - j.started),
             j.title
         );
+        if let Some(p) = &j.progress {
+            println!("  {:<8} {:>8}  {}", "", "", p.summary());
+        }
         println!("  {:<8} {:>8}  {}", "", "", j.why);
         println!("  {:<8} {:>8}  {}", "", "", j.key);
     };
@@ -320,10 +439,12 @@ fn list(settings: Settings, json: bool) -> i32 {
             None => "",
         };
         println!(
-            "{}  {}  (pid {}{busy})",
+            "{}  {}  ({}{busy})",
             s.agent,
             s.title,
-            s.pid.map(|p| p.to_string()).unwrap_or_default()
+            s.pid
+                .map(|p| format!("pid {p}"))
+                .unwrap_or_else(|| s.key.clone())
         );
         let jobs: Vec<&Job> = monitor
             .jobs
@@ -502,6 +623,10 @@ fn status(settings: Settings, text: &str, json: bool) -> i32 {
             "key": job.key,
             "title": job.title,
             "state": job.state.tag(),
+            "progress": job.progress,
+            "expected_interval_seconds": job.interval,
+            "next_check_at": job.next_check,
+            "session": job.session,
             "why": job.why,
             "running_for": job.ended.unwrap_or_else(util::now) - job.started,
             "lines": job.totals.lines,
@@ -511,10 +636,16 @@ fn status(settings: Settings, text: &str, json: bool) -> i32 {
         });
         println!("{line}");
     } else {
-        println!("{}: {} — {}", job.state.tag(), job.title, job.why);
-        if let Some(last) = last {
-            println!("last line: {}", util::fit(&last, 200));
-        }
+        print!(
+            "{}",
+            crate::savings::status_text(
+                job.state,
+                &job.title,
+                &job.why,
+                job.progress.as_ref(),
+                last.as_deref()
+            )
+        );
     }
     0
 }
@@ -725,6 +856,7 @@ fn watch(mut settings: Settings, only: Option<&str>, duration: Option<&str>, jso
                     "title": job.title,
                     "command": job.command,
                     "state": job.state.tag(),
+                    "progress":job.progress,
                     "why": job.why,
                 });
                 println!("{line}");
@@ -929,9 +1061,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_window_opens_in_the_classic_look() {
+    fn the_window_opens_in_the_sessions_look() {
         let cli = Cli::try_parse_from(["vitals"]).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(cli.look, Look::Classic);
+        assert_eq!(cli.look, Look::Sessions);
         let cli =
             Cli::try_parse_from(["vitals", "--look", "monitor"]).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(cli.look, Look::Monitor);

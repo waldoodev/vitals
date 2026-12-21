@@ -5,15 +5,15 @@ description: Use when Vitals (vitals wait, vitals status, vitals list or its win
 
 # Fix what Vitals found
 
-Stop a job with `vitals stop <job> --yes` (or your own tool, like TaskStop in Claude Code). It stops the job and every program it started. Then fix the cause and run it again, with `vitals wait` beside it (the vitals-wait skill).
+Start with a read-only check. Confirm the job identity, latest checkpoint, expected interval and whether the counter is moving. A warning alone does not establish a failure. Respect read-only requests and obtain permission before stopping or restarting a job. Avoid duplicate runs.
 
 ## STUCK
 
 No output, no processor and no disk for the stuck time (10 minutes unless `--stuck-after` says otherwise). The line says what it found, for example "holds a network connection that sends nothing" or "only runs `sleep 5` again and again".
 
-- Most often a call with no timeout: a request, a database lock, a pipe nobody writes to. Stop it, give the call a timeout, run it again.
+- Check for a long network request, database lock or stalled pipe. Report which evidence supports the diagnosis.
 - A loop that only waits for something that will not come: check what it waits for (a file, a port, another job) before you run it again.
-- It rests on purpose (a long `sleep`, a poll every hour)? Then it is fine: wait on it with a longer `--stuck-after`.
+- If it rests deliberately, check its next expected update. The user can set the expected interval with `I` on that job or use a longer `--stuck-after`.
 
 ## ASKING
 
