@@ -22,8 +22,13 @@
     $ProgressPreference = "SilentlyContinue"
     $repo = if ($env:VITALS_REPO) { $env:VITALS_REPO } else { "waldoodev/vitals" }
     $bin = if ($env:VITALS_BIN) { $env:VITALS_BIN } else { Join-Path $env:LOCALAPPDATA "Programs\Vitals" }
-    # The one Windows download. It also runs on Windows for ARM.
-    $name = "vitals-x86_64-pc-windows-msvc"
+    # Prefer the OS architecture even when PowerShell runs under emulation.
+    $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+    $name = switch ($arch) {
+        "ARM64" { "vitals-aarch64-pc-windows-msvc" }
+        "AMD64" { "vitals-x86_64-pc-windows-msvc" }
+        default { throw "Vitals requires 64-bit Windows on x64 or ARM64. Detected $arch." }
+    }
 
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("vitals-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force $tmp | Out-Null
@@ -121,7 +126,7 @@
             & $dest setup
         }
         Write-Host ""
-        Write-Host "Type  vitals  to watch every job your AI agents start."
+        Write-Host "Run  vitals demo  to try the controls, or  vitals  to see your jobs."
         if ($env:VITALS_SETUP -ne "1") {
             Write-Host "Type  vitals setup  to give your AI agents the Vitals skills."
         }

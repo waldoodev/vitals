@@ -5,8 +5,8 @@
 <h3 align="center">See what your AI agents are running.</h3>
 
 <p align="center">
-  Follow a Python batch, catch a stalled build and ask the right agent for an update.<br>
-  One terminal. Local monitoring. No model calls while you watch.
+  Is that Python job still making progress, waiting for its next check or stuck?<br>
+  Follow your jobs in one terminal without spending tokens on status checks.
 </p>
 
 <p align="center">
@@ -22,7 +22,11 @@
 
 <p align="center"><sub>Recorded in demo mode with simulated jobs. <a href="docs/sessions.png">View a still screenshot</a></sub></p>
 
-I built Vitals after a long Python job kept timing out while my agent said it was running. I wanted to see the last successful step, how long the counter had been still and which session could investigate.
+I built Vitals for myself. I work with large databases and usually have a few AI agents running Python scripts at the same time. One might be collecting data, another building a database and a third analyzing the results. Some of these jobs take hours or even days.
+
+I'd come back, see “running” and still have to ask the agent how far it got. Sometimes the script had been retrying the same request for an hour. Other times it was just waiting for its next scheduled check. I got tired of spending tokens to find out which.
+
+Now I keep Vitals open in another terminal. If the counter has moved, I can leave the job alone. If something looks off, I can see the last few lines of output and ask the right agent to take a look.
 
 **Running** shows only sessions with active work. **Attention** keeps failed jobs, missing processes and repeated errors easy to find. **Ended** shows recent results. Vitals follows local jobs started by Codex, Claude Code, Gemini CLI, Cursor, Aider and [other agents](docs/guide.md#agents-and-pings).
 
@@ -30,19 +34,21 @@ I built Vitals after a long Python job kept timing out while my agent said it wa
 
 [Download the latest release](https://github.com/waldoodev/vitals/releases/latest) and extract the archive, or use an installer below. Both installers check the download against the release's SHA-256 checksums. Run the same command again to update.
 
-**Windows x64** · [Review the PowerShell installer](https://github.com/waldoodev/vitals/blob/main/install.ps1)
+**Windows x64 or ARM64** · [Review the PowerShell installer](https://github.com/waldoodev/vitals/blob/main/install.ps1)
 
 ```powershell
 irm https://raw.githubusercontent.com/waldoodev/vitals/main/install.ps1 | iex
 ```
 
-**macOS (Apple silicon or Intel) and Linux x64** · [Review the shell installer](https://github.com/waldoodev/vitals/blob/main/install.sh)
+**macOS (Apple silicon or Intel) and Linux (x64 or ARM64)** · [Review the shell installer](https://github.com/waldoodev/vitals/blob/main/install.sh)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/waldoodev/vitals/main/install.sh | sh
 ```
 
-Run `vitals demo` to try the controls with simulated sessions. The demo never sends a ping or stops a program. Press **Q** to exit, then run `vitals` on the machine running your jobs. No agent setup is required to open the dashboard.
+Run `vitals demo` to try the controls with simulated sessions. Press **Q** to exit, then run `vitals` on the machine running your jobs. The demo never sends a ping or stops a program. No agent setup is required to open the dashboard.
+
+If your terminal can't find `vitals`, open a new PowerShell window on Windows or run `~/.local/bin/vitals demo` on macOS and Linux. For jobs running inside WSL or on a remote server, run the Linux installer inside that environment.
 
 <details>
 <summary>Build from source with Rust and Git</summary>

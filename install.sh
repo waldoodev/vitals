@@ -45,6 +45,7 @@ if [ -z "$target" ]; then
         "Darwin arm64") target=aarch64-apple-darwin ;;
         "Darwin x86_64") target=x86_64-apple-darwin ;;
         "Linux x86_64" | "Linux amd64") target=x86_64-unknown-linux-musl ;;
+        "Linux aarch64" | "Linux arm64") target=aarch64-unknown-linux-musl ;;
         MINGW* | MSYS* | CYGWIN*)
             fail "this is Windows. In PowerShell run:  irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex"
             ;;
@@ -56,7 +57,8 @@ fi
 name="vitals-$target"
 
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+stage=""
+trap 'rm -rf "$tmp"; if [ -n "$stage" ]; then rm -f "$stage"; fi' EXIT
 
 from="${VITALS_FROM:-}"
 case "$from" in
@@ -101,20 +103,17 @@ tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
 
 # Next to where it goes (the temporary folder may not allow programs to run).
 mkdir -p "$BIN"
-cp "$tmp/$name/vitals" "$BIN/.vitals.new"
-chmod +x "$BIN/.vitals.new"
-# macOS refuses to open what a browser downloaded until it is cleared.
-if [ "$(uname -s)" = Darwin ]; then
-    xattr -d com.apple.quarantine "$BIN/.vitals.new" 2> /dev/null || true
-fi
+stage="$(mktemp "$BIN/.vitals.XXXXXXXX")"
+cp "$tmp/$name/vitals" "$stage"
+chmod +x "$stage"
 # It must start on this computer before it replaces anything.
-version="$("$BIN/.vitals.new" --version 2> /dev/null)" || version=""
+version="$("$stage" --version 2> /dev/null)" || version=""
 if [ -z "$version" ]; then
-    rm -f "$BIN/.vitals.new"
     fail "the downloaded program does not start on this computer. Nothing was installed"
 fi
 # Into place in one step, so a copy that is running is never half replaced.
-mv -f "$BIN/.vitals.new" "$BIN/vitals"
+mv -f "$stage" "$BIN/vitals"
+stage=""
 
 say "Vitals is installed ($version): $BIN/vitals"
 if [ "${VITALS_SETUP:-}" = 1 ]; then
@@ -124,14 +123,14 @@ case ":$PATH:" in
     *":$BIN:"*) ;;
     *)
         say ""
-        say "One more step: $BIN is not on your PATH yet. Add this line to ~/.zshrc"
-        say "(macOS) or ~/.bashrc (Linux), then open a new terminal:"
+        say "You can run \"$BIN/vitals\" demo right away."
+        say "To use vitals from any folder, add this line to your shell profile:"
         say ""
         say "  export PATH=\"$BIN:\$PATH\""
         ;;
 esac
 say ""
-say "Type  vitals  to watch every job your AI agents start."
+say "Run  vitals demo  to try the controls, or  vitals  to see your jobs."
 if [ "${VITALS_SETUP:-}" != 1 ]; then
     say "Type  vitals setup  to give your AI agents the Vitals skills."
 fi

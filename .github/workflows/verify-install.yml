@@ -1,0 +1,68 @@
+name: Verify public installers
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm, ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          persist-credentials: false
+      # Use the public URLs from the README, with no API token or local archive.
+      # A path with spaces and non-ASCII text catches shell quoting regressions.
+      - name: Install on macOS and Linux
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export VITALS_BIN="$RUNNER_TEMP/Vitals test Łódź"
+          curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh" -o "$RUNNER_TEMP/install.sh"
+          cmp install.sh "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh"
+          "$VITALS_BIN/vitals" --version
+          if [[ "$RUNNER_ARCH" == ARM64 ]]; then
+            file "$VITALS_BIN/vitals" | grep -Ei 'arm64|aarch64'
+          else
+            file "$VITALS_BIN/vitals" | grep -Ei 'x86[_-]64'
+          fi
+          bash .github/smoke.sh "$VITALS_BIN/vitals"
+      - name: Install with Windows PowerShell
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          VITALS_NO_PATH: "1"
+          VITALS_BIN: ${{ runner.temp }}\Vitals test Łódź
+        run: |
+          $url = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/main/install.ps1"
+          $script = Join-Path $env:RUNNER_TEMP "install.ps1"
+          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $script
+          if ((Get-FileHash $script).Hash -ne (Get-FileHash install.ps1).Hash) { throw "Installer mismatch" }
+          & $script
+          & "$env:VITALS_BIN\vitals.exe" --version
+      - name: Reinstall with PowerShell 7
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VITALS_NO_PATH: "1"
+          VITALS_BIN: ${{ runner.temp }}\Vitals test Łódź
+        run: |
+          & "$env:RUNNER_TEMP\install.ps1"
+          $exe = "$env:VITALS_BIN\vitals.exe"
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 4)
+          $expected = if ($env:RUNNER_ARCH -eq 'ARM64') { 0xAA64 } else { 0x8664 }
+          if ($machine -ne $expected) { throw "Unexpected Windows CPU architecture" }
+          $screen = & $exe snapshot --demo --width 100 --height 30 | Out-String
+          if ($screen -notmatch 'SESSION / JOB') { throw "Missing dashboard" }
