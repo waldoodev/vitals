@@ -17,6 +17,8 @@ jobs:
         os: [windows-latest, windows-11-arm, ubuntu-latest, ubuntu-24.04-arm, macos-15-intel, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -32,7 +34,12 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/main/install.sh" -o "$RUNNER_TEMP/install.sh"
           cmp install.sh "$RUNNER_TEMP/install.sh"
           sh "$RUNNER_TEMP/install.sh"
-          "$VITALS_BIN/vitals" --version
+          version=$("$VITALS_BIN/vitals" --version)
+          echo "$version"
+          if [[ -n "$RELEASE_TAG" && "$version" != "vitals ${RELEASE_TAG#v}" ]]; then
+            echo "Expected $RELEASE_TAG from the public installer" >&2
+            exit 1
+          fi
           if [[ "$RUNNER_ARCH" == ARM64 ]]; then
             file "$VITALS_BIN/vitals" | grep -Ei 'arm64|aarch64'
           else
@@ -51,7 +58,11 @@ jobs:
           Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $script
           if ((Get-FileHash $script).Hash -ne (Get-FileHash install.ps1).Hash) { throw "Installer mismatch" }
           & $script
-          & "$env:VITALS_BIN\vitals.exe" --version
+          $version = & "$env:VITALS_BIN\vitals.exe" --version
+          Write-Output $version
+          if ($env:RELEASE_TAG -and $version -ne "vitals $($env:RELEASE_TAG.TrimStart('v'))") {
+            throw "Expected $env:RELEASE_TAG from the public installer"
+          }
       - name: Reinstall with PowerShell 7
         if: runner.os == 'Windows'
         shell: pwsh
@@ -61,6 +72,10 @@ jobs:
         run: |
           & "$env:RUNNER_TEMP\install.ps1"
           $exe = "$env:VITALS_BIN\vitals.exe"
+          $version = & $exe --version
+          if ($env:RELEASE_TAG -and $version -ne "vitals $($env:RELEASE_TAG.TrimStart('v'))") {
+            throw "Expected $env:RELEASE_TAG after reinstall"
+          }
           $bytes = [IO.File]::ReadAllBytes($exe)
           $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 4)
           $expected = if ($env:RUNNER_ARCH -eq 'ARM64') { 0xAA64 } else { 0x8664 }

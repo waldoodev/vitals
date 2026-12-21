@@ -90,7 +90,7 @@ The default is one read. No historical polling rate is assumed. The calculation 
 
 Use the dashboard on its own if you only want visibility. The optional hook can alert Claude when a background job needs attention. Agent responses may use paid AI turns.
 
-The **v0.3.0 release** can include job titles, diagnostic text and the last output line in hook alerts. On the **main branch**, the hook requests a read-only check using the state, task ID, PID and measured progress when available. It omits commands, prompts and raw output. Claude can still inspect the job using its existing permissions.
+Starting with **v0.3.1**, the hook requests a read-only check using the state, task ID, PID and measured progress when available. It omits commands, prompts and raw output. Claude can still inspect the job using its existing permissions. Earlier versions could include job titles, diagnostic text and the last output line in hook alerts.
 
 ## Local data and troubleshooting
 
