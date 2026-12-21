@@ -10,6 +10,7 @@ Use stable Rust with Cargo. Windows builds work with the MSVC Rust toolchain and
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo doc --locked --no-deps
 cargo run --locked -- demo
 ```
 
@@ -21,13 +22,21 @@ The ignored Codex integration check requires an isolated, credential-free app se
 
 | Change | Files |
 | --- | --- |
-| Discovering jobs and agent ownership | [agents](src/agents.rs), [monitor](src/monitor.rs), [platform readers](src/sys) |
+| Process trees and agent ownership | [processes](src/procs.rs), [agent marks](src/agents.rs), [job discovery](src/monitor/discovery.rs), [Claude Code](src/monitor/discovery/claude_code.rs) |
+| Job identity and history across refreshes | [monitor](src/monitor.rs), [merging observations](src/monitor/merge.rs) |
+| Activity and warnings | [measurement](src/monitor/measure.rs), [state decisions](src/monitor/verdict.rs), [monitor tests](src/monitor/tests.rs) |
 | Measured progress and deliberate waits | [progress](src/progress.rs), [tracking](src/track.rs), [intervals](src/cadence.rs) |
 | Terminal behavior | [Sessions](src/tui/sessions.rs), [input](src/tui/mod.rs), [snapshot tests](src/tui/snapshot.rs) |
-| Message routing | [ping previews and channels](src/ping.rs), [Codex](src/codex.rs) |
+| Message routing | [ping previews and channels](src/ping.rs), [Codex](src/codex.rs), [optional Claude hook](src/setup.rs) |
 | Reference token counts | [savings](src/savings.rs) |
 
 Add a regression test with synthetic data. For UI work, try a narrow terminal, 80×24 and a wide window. Check an empty list, a changing selection and a job ending while a dialog is open.
+
+## Verify a release build
+
+Run the release workflow manually on a branch to build all six archives and test them without publishing. The Intel Mac runner cross-compiles the Apple silicon binary and verifies its architecture and signature. A separate Apple silicon runner executes it.
+
+Pushing a version tag creates a draft after the packages pass their checks. Publishing the draft starts the [installer checks](.github/workflows/verify-install.yml) against the public downloads on all six systems, including Apple silicon.
 
 ## Record the README
 
