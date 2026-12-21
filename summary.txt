@@ -1,0 +1,15 @@
+
+✓ main ci · 50821712927
+Triggered via push about 5 minutes ago
+
+JOBS
+✓ test (macos-15-intel, x86_64-apple-darwin) in 3m48s (ID 156845769659)
+✓ lint in 25s (ID 156845770036)
+✓ test (ubuntu-latest, x86_64-unknown-linux-musl) in 1m58s (ID 156845770479)
+✓ test (windows-latest, x86_64-pc-windows-msvc, .exe) in 4m38s (ID 156845770760)
+
+ANNOTATIONS
+requesting annotations returned 403 Forbidden as the token does not have sufficient permissions. Note that it is not currently possible to create a fine-grained PAT with the `checks:read` permission.
+
+For more information about a job, try: gh run view --job=<job-id>
+View this run on GitHub: https://github.com/waldoodev/vitals/actions/runs/50821712927
