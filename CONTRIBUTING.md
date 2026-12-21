@@ -16,7 +16,7 @@ cargo run --locked -- demo
 
 The [cases](cases) directory contains small examples of common job states. Run deliberate hangs, prompts and stop tests in a disposable environment. The full [smoke test](.github/smoke.sh) observes system processes and exercises setup in a temporary home. Use a clean test runner.
 
-The ignored Codex integration check requires an isolated, credential-free app server with an artificial local model endpoint. Keep it separate from normal test runs. Never test ping delivery against someone's live conversation.
+The optional [Codex routing test](tests/isolated_codex.py) requires Python 3.10+ and a Codex CLI with app-server proxy support. Run `python tests/isolated_codex.py` from the repository root. It builds the Rust test, starts a disposable Codex server and uses a simulated model on loopback. It checks both an idle thread and a follow-up during an active turn. Never test delivery against someone's live conversation.
 
 ## Where to start
 

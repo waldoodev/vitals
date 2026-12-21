@@ -299,29 +299,49 @@ pub fn ping(id: &str, text: &str) -> ResultOf<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Run only with an isolated, credential-free app server and local provider.
+
     #[test]
-    #[ignore]
+    #[ignore = "requires a disposable server, run python tests/isolated_codex.py"]
     fn isolated_server() {
-        let home = home().unwrap();
+        let home = PathBuf::from(std::env::var_os("CODEX_HOME").expect("isolated CODEX_HOME"));
         assert!(home.join("vitals-isolated-test").is_file());
+        assert!(!home.join("auth.json").exists());
         assert!(
             std::fs::read_to_string(home.join("config.toml"))
                 .unwrap()
                 .contains("http://127.0.0.1:")
         );
         let mut c = Connection::connect().unwrap();
-        let t=c.call("thread/start",json!({"modelProvider":"localtest","model":"test","approvalPolicy":"never","sandbox":"read-only","cwd":home})).unwrap();
+        let t = c
+            .call(
+                "thread/start",
+                json!({
+                    "modelProvider": "localtest",
+                    "model": "test",
+                    "approvalPolicy": "never",
+                    "sandbox": "read-only",
+                    "cwd": home,
+                }),
+            )
+            .unwrap();
         let id = t["thread"]["id"].as_str().unwrap();
         let entries = loaded().unwrap();
         assert!(entries.iter().any(|s| s.thread.as_deref() == Some(id)));
         assert!(for_jobs(&[ID.to_owned()].into()).unwrap().is_empty());
         assert_eq!(for_jobs(&[id.to_owned()].into()).unwrap().len(), 1);
         assert!(ping(id, "Test observation").unwrap().contains("new turn"));
-        std::thread::sleep(Duration::from_millis(300));
+        // The local provider holds the stream open. Wait until the server
+        // sees this exact thread as active, even on a slow test host.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while c.thread(id).unwrap()["status"]["type"] != "active" {
+            assert!(std::time::Instant::now() < deadline, "turn did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(ping(id, "Test follow-up").unwrap().contains("active turn"));
     }
+
     const ID: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
     #[test]
     fn only_a_verified_session_and_turn_are_eligible() {
         let active = json!({"type":"active","activeFlags":[]});
