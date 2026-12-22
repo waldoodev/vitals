@@ -1,5 +1,7 @@
 # The same line endings on every system, whatever git is set to there.
 * text=auto eol=lf
 
-*.gif binary
-*.png binary
+*.woff2 binary
+# Drawn by docs/record/record.py, so nobody has to read them in a diff.
+docs/*.svg linguist-generated
+docs/states/*.svg linguist-generated

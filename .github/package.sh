@@ -16,7 +16,8 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/$name/docs"
 cp README.md LICENSE "$program" "$work/$name/"
-cp docs/guide.md docs/logo.svg docs/sessions.png docs/*.gif "$work/$name/docs/"
+cp docs/guide.md docs/*.svg "$work/$name/docs/"
+cp -r docs/states "$work/$name/docs/"
 cp -r skills "$work/$name/"
 case "$program" in
     *.exe) (cd "$work" && 7z a "$out/$name.zip" "$name" > /dev/null) ;;

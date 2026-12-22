@@ -1,150 +1,114 @@
 <p align="center">
-  <img src="docs/logo.svg" width="360" alt="Vitals">
+  <picture>
+    <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/logo-phone-dark.svg">
+    <source media="(max-width: 600px)" srcset="docs/logo-phone-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
+    <img src="docs/logo-light.svg" alt="Vitals">
+  </picture>
 </p>
 
-<h3 align="center">See what your AI agents are running.</h3>
+<h3 align="center">See what your AI agents are running, and what got stuck</h3>
 
 <p align="center">
-  Is that Python job still making progress, waiting for its next check or stuck?<br>
-  Follow your jobs in one terminal without spending tokens on status checks.
+  Vitals runs in a terminal and shows every job that Claude Code, Codex and other agents
+  have started on your computer: how far it is, what it printed last, and whether it is still doing anything.
 </p>
 
 <p align="center">
-  <a href="https://github.com/waldoodev/vitals/releases/latest">Download</a> ·
-  <a href="#quick-start">Quick start</a> ·
-  <a href="#when-a-job-goes-quiet">Quiet jobs</a> ·
-  <a href="#token-savings">Token savings</a> ·
-  <a href="docs/guide.md">Field guide</a> ·
-  <a href="https://github.com/waldoodev/vitals/blob/main/CONTRIBUTING.md">Contribute</a>
+  <a href="#install">Install</a> ·
+  <a href="https://github.com/waldoodev/vitals/releases/latest">Latest release</a> ·
+  <a href="docs/guide.md">Field guide</a>
 </p>
 
-![Vitals groups running jobs by session, shows live activity and opens a ping preview for a selected job](docs/demo.gif)
+<p align="center">
+  <picture>
+    <source media="(max-width: 600px)" srcset="docs/vitals-phone.svg">
+    <img src="docs/vitals.svg" alt="The Vitals window. An import has been silent for 13 hours, and its page shows a flat line and an open connection. Another job runs, but its calls time out. Then a message to its agent, ready to send.">
+  </picture>
+  <br>
+  <sub>The real window, showing the jobs of <code>vitals demo</code></sub>
+</p>
 
-<p align="center"><sub>Recorded in demo mode with simulated jobs. <a href="docs/sessions.png">View a still screenshot</a></sub></p>
+I work with large databases and usually have a few AI agents running Python scripts at the same time. Some of those scripts take hours, some take days.
 
-I built Vitals for myself. I work with large databases and usually have a few AI agents running Python scripts at the same time. One might be collecting data, another building a database and a third analyzing the results. Some of these jobs take hours or even days.
+When I came back, the agent only said "running". Sometimes the script had been repeating the same failed request for an hour. Sometimes it was fine and just waiting for its next check. To find out I had to ask the agent, and every question costs tokens.
 
-I'd come back, see “running” and still have to ask the agent how far it got. Sometimes the script had been retrying the same request for an hour. Other times it was just waiting for its next scheduled check. I got tired of spending tokens to find out which.
+So I built this, and now it stays open in a second terminal. If the numbers move, I leave the job alone. If something looks wrong, I open it, read the last lines and ask the right agent to take a look.
 
-Now I keep Vitals open in another terminal. If the counter has moved, I can leave the job alone. If something looks off, I can see the last few lines of output and ask the right agent to take a look.
+<a name="quick-start"></a>
 
-**Running** shows only sessions with active work. **Attention** keeps failed jobs, missing processes and repeated errors easy to find. **Ended** shows recent results. Vitals follows local jobs started by Codex, Claude Code, Gemini CLI, Cursor, Aider and [other agents](docs/guide.md#agents-and-pings).
+## Install
 
-## Quick start
-
-[Download the latest release](https://github.com/waldoodev/vitals/releases/latest) and extract the archive, or use an installer below. Both installers check the download against the release's SHA-256 checksums. Run the same command again to update.
-
-**Windows x64 or ARM64** · [Review the PowerShell installer](https://github.com/waldoodev/vitals/blob/main/install.ps1)
+Windows, in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/waldoodev/vitals/main/install.ps1 | iex
 ```
 
-**macOS (Apple silicon or Intel) and Linux (x64 or ARM64)** · [Review the shell installer](https://github.com/waldoodev/vitals/blob/main/install.sh)
+macOS and Linux:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/waldoodev/vitals/main/install.sh | sh
 ```
 
-Run `vitals demo` to try the controls with simulated sessions. Press **Q** to exit, then run `vitals` on the machine running your jobs. The demo never sends a ping or stops a program. No agent setup is required to open the dashboard.
-
-If your terminal can't find `vitals`, open a new PowerShell window on Windows or run `~/.local/bin/vitals demo` on macOS and Linux. For jobs running inside WSL or on a remote server, run the Linux installer inside that environment.
-
-<details>
-<summary>Build from source with Rust and Git</summary>
-
-Install [Rust](https://rustup.rs/) and run
+Look around with demo jobs first. Nothing in there is real, so you can press everything:
 
 ```sh
-cargo install --git https://github.com/waldoodev/vitals --locked
+vitals demo
 ```
 
-</details>
+Then run `vitals`. There is nothing to set up. It finds Claude Code, Codex, Gemini CLI, Cursor, Copilot, Aider, OpenCode, Goose, Amp, Qwen Code, Kimi, Crush and Antigravity by itself. To update, run the install line again.
 
-### Keyboard shortcuts
+You can read the installers before you run them ([Windows](https://github.com/waldoodev/vitals/blob/main/install.ps1), [macOS and Linux](https://github.com/waldoodev/vitals/blob/main/install.sh)). They install one program and check it against the checksums of the release. Or take the file from [the latest release](https://github.com/waldoodev/vitals/releases/latest) yourself, or build it with Rust: `cargo install --git https://github.com/waldoodev/vitals --locked`
 
-| Key | Action |
-| --- | --- |
-| **↑ ↓** · **Tab** | Pick a job or jump between sessions |
-| **Enter** · **Esc** | Inspect output, activity and processes, then return |
-| **N** · **← →** | Jump to the next issue or switch tabs |
-| **P** | Preview a progress check or repair request |
-| **I** | Tell Vitals how long this job normally sleeps |
-| **$** or **B** | Compare log and status token counts |
-| **Space** · **A** | Fold a session or expand all |
-| **V** · **?** | Switch layouts or open help |
+## What it tells you
 
-## When a job goes quiet
+A job that says `LIVE`, `BUSY`, `WAIT` or `QUIET` can be left alone, and so can a server (`SERVING`). These want a look:
 
-A monitor that sleeps for an hour can look like a stalled worker. Select it, press **I**, choose **60 min** with the arrow keys and press **Enter**. Vitals allows a five-minute grace period for that interval. Only the inactivity warning changes. The program and its schedule keep running as before.
+| &nbsp;&nbsp;&nbsp;&nbsp;State&nbsp;&nbsp;&nbsp;&nbsp; | What happened |
+| :-: | --- |
+| <img src="docs/states/stuck.svg" alt="STUCK"> | It stopped doing anything: no output, no processor, no disk for ten minutes. Often it waits for an answer from the network that never comes. |
+| <img src="docs/states/timeout.svg" alt="TIMEOUT"> | It still runs, but its requests keep timing out. |
+| <img src="docs/states/errors.svg" alt="ERRORS"> | It still runs, but it prints one error after another. |
+| <img src="docs/states/asking.svg" alt="ASKING"> | It asks a question and nobody is there to answer. |
+| <img src="docs/states/ghost.svg" alt="GHOST"> | The agent thinks it is running, but there is no such program any more. |
+| <img src="docs/states/left.svg" alt="LEFT"> | The subagent that started it is finished. The job still runs and nobody reads it. |
+| <img src="docs/states/over.svg" alt="OVER"> | It runs longer than the limit you gave it. |
+| <img src="docs/states/check.svg" alt="CHECK"> | It says it is done, but there were errors on the way. |
+| <img src="docs/states/died.svg" alt="DIED"> | It ended with an error, or something killed it. |
 
-Vitals can also recognize explicit messages such as `next check in 1 hour` in newly observed output. A **STUCK** warning is a reason to check the latest checkpoint. Confirm the expected pause and recent activity before restarting anything.
+A script that sleeps for an hour between two checks is not stuck. Vitals learns how long a job usually rests, and with <kbd>I</kbd> you can tell it.
 
-<details>
-<summary>Watch Vitals inspect timeouts and set an expected interval</summary>
+## In the window
 
-![The detail view shows timeouts and job output, followed by the expected interval controls](docs/timeouts.gif)
+Pick a job with <kbd>↑</kbd> <kbd>↓</kbd> and press <kbd>Enter</kbd> to see its output, its programs, its connections and how busy it was. <kbd>N</kbd> takes you to the next problem. <kbd>L</kbd> gives a job a time limit, <kbd>S</kbd> stops it (it asks first), and <kbd>?</kbd> shows the other keys. The mouse works too.
 
-</details>
+<kbd>P</kbd> asks the agent that started the job to look at it. Vitals writes the message, and you read it before anything is sent. It can go straight into a Codex or Claude Code conversation once you [connect them](docs/guide.md#agents-and-pings). For every other agent, <kbd>C</kbd> copies it.
 
-### Track a Python job
+## Let the agent wait
 
-If a job already writes readable progress, leave it running. Vitals looks for counters such as `6400/10000`, `6400 of 10000`, tqdm output and pytest percentages. A counter may describe just one stage. When the total is unknown, the dashboard shows activity.
+An agent that waits for a long job reads the log, sleeps, reads the log again, and every round costs tokens. With `vitals wait` it runs one command and gets one answer, when the job is done or when something is wrong:
 
-For a **new** script whose output would otherwise stay inside the agent's terminal, have the agent start it with
-
-```sh
-vitals track -- python -u analyze.py
+```console
+$ vitals wait import_orders.py
+STUCK: Import the old orders — no output, no processor, no disk for 10m 01s.
+last line: POST /v1/orders (orders-0569.csv)
 ```
 
-The wrapper forwards stdout and stderr, shares numeric progress locally and returns the child’s exit code. The script still needs to print progress.
+`vitals status` gives one line about a job without waiting, and `vitals list` shows all of them. Both can print JSON.
 
-### Ask the owner
+`vitals setup` teaches this to your agents. It adds four short [skills](skills), and for Claude Code a hook that wakes it when a background job gets into trouble. `vitals setup --undo` takes everything out again.
 
-Press **P** and review the destination and message. **1 Check** requests a read-only update. **2 Fix** asks the agent to diagnose and repair the selected job, with approval before stopping, restarting or deleting anything. **Enter** sends when a connection is verified. **C** copies a draft. **Esc** cancels.
+I tried it with [a job that hangs halfway](https://github.com/waldoodev/vitals/blob/main/cases/stall.py). On its own, Claude needed 17 turns to find out. With `vitals wait` it needed 4. That was one run each, so take it as an example. For your own jobs, press <kbd>$</kbd> in the window: it compares what reading the log costs with what one status line costs.
 
-Direct delivery requires a loaded Codex conversation or an explicitly enabled Claude Code channel. Check the original chat for the reply. A ping may consume AI credits and the agent retains its existing permissions. [How routing works →](docs/guide.md#agents-and-pings)
+## Good to know
 
-## Token savings
+- It sees the computer it runs on. If your agents work in WSL or on a server, install it there.
+- It shows progress when a script prints some: `12/300`, `4%`, tqdm and pytest all work.
+- It can tell you that a job still works. It can't tell you if the result is right.
+- On macOS it can't see open files and connections, so it knows less about why a job is stuck.
+- Nothing leaves your computer unless you send a message with <kbd>P</kbd>. The window does show commands, paths and output, so take your screenshots with `vitals demo`.
 
-Press **$** on a job to compare its recent log with the compact response from `vitals status`. Move **← →** to model reading the same sample repeatedly versus asking for one status.
+The [field guide](docs/guide.md) has the details. In [cases](https://github.com/waldoodev/vitals/tree/main/cases) there are small scripts that hang, ask or time out on purpose, if you want to watch Vitals catch one. And if it gets one of your jobs wrong, please [tell me](https://github.com/waldoodev/vitals/issues).
 
-![Token savings panel comparing repeated reads with one compact status](docs/savings.gif)
-
-Try the reproducible example locally.
-
-```sh
-vitals savings --demo
-```
-
-| Simulated input | Reference tokens |
-| --- | ---: |
-| 60 lines of job output | 600 |
-| One compact status | 43 |
-| Difference for one check | **557 fewer** |
-
-The counts use the [o200k_base tokenizer](https://docs.rs/tiktoken-rs/latest/tiktoken_rs/) locally. **This is a comparison of input text.** It cannot establish what an agent would have read or what a provider actually billed. Vitals shows unknown when there is no usable sample and reports when the summary is longer. [Method, limits and optional pricing →](docs/guide.md#how-the-comparison-works)
-
-## Let an agent wait
-
-```sh
-vitals list
-vitals status analyze.py
-vitals wait analyze.py --timeout 2h
-```
-
-The wait runs locally and returns when the job ends, needs attention or reaches the requested wait timeout. An agent can use it in place of a loop that repeatedly reads logs. `vitals setup` optionally installs [agent skills](skills) and a Claude Code background hook. Review [what setup changes](docs/guide.md#optional-agent-setup) first.
-
-## Platform support
-
-| Platform | Visibility |
-| --- | --- |
-| Windows | Processes, writable files, network sockets and observed process exit codes |
-| Linux | Processes, writable files and sockets where `/proc` permissions allow |
-| macOS | Processes, supported agent output and tracked counters. Open-file and socket inspection is limited |
-
-Run Vitals on the same host as the jobs. The terminal supports true color, 256 colors and 16 colors. For remote work, run it inside the SSH session. See the [field guide](docs/guide.md) for permissions, visibility limits, alerts, commands and troubleshooting.
-
-## License
-
-[MIT](LICENSE)
+[Contributing](https://github.com/waldoodev/vitals/blob/main/CONTRIBUTING.md) · [MIT license](LICENSE)
