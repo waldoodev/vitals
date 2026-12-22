@@ -2,12 +2,13 @@
 //! second. The monitor works on its own thread and hands these over, so the
 //! window never waits for a slow look and keeps moving.
 
-use crate::claude::TaskKind;
+use crate::claude::{self, TaskKind};
 use crate::limits::Rule;
 use crate::monitor::{
     self, Alert, Counts, Minute, Monitor, Origin, OutLine, Second, Session, State,
 };
 use crate::sys::Conn;
+use crate::util;
 use std::path::PathBuf;
 
 /// Lines of output handed to the window per job.
@@ -46,6 +47,21 @@ pub struct ProcRow {
     pub cmd: String,
     pub cpu: f32,
     pub memory: u64,
+}
+
+impl ProcRow {
+    /// Its command, made short. Of a shell that Claude Code wrapped around a
+    /// command it is that command, or only the name of the shell if the
+    /// wrapper hides it.
+    pub fn short(&self) -> String {
+        if !claude::is_wrapper(&self.cmd) {
+            return util::short_command(&self.cmd);
+        }
+        match claude::command_in_shell(&self.cmd) {
+            Some(command) => util::short_command(&command),
+            None => self.name.trim_end_matches(".exe").to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -222,7 +238,12 @@ impl Monitor {
                     totals: job.totals,
                     progress: job.progress.clone(),
                     last_output: job.last_output,
-                    last_life: job.last_life,
+                    // A stuck job is flat for as long as it was watched.
+                    last_life: if job.state == State::Stuck {
+                        job.seen_quiet_from(now)
+                    } else {
+                        job.last_life
+                    },
                     longest_gap: job.longest_gap,
                     interval: job.interval,
                     next_check: job.next_check,
@@ -283,5 +304,34 @@ impl Monitor {
         for kid in kids {
             self.tree_rows(kid, depth + 1, within, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The list of programs once called these shells "}", the last thing in
+    /// the wrapper.
+    #[test]
+    fn a_wrapped_shell_goes_by_what_it_runs_or_by_its_name() {
+        let short = |name: &str, cmd: &str| {
+            let row = ProcRow {
+                pid: 1,
+                depth: 0,
+                name: name.into(),
+                cmd: cmd.into(),
+                cpu: 0.0,
+                memory: 0,
+            };
+            row.short()
+        };
+        let hidden =
+            r#"bash.exe -c "read -r __claude_line || { exit 126; }; eval \"$__claude_line\"""#;
+        assert_eq!(short("bash.exe", hidden), "bash");
+        let shown = "bash -c \"source ~/.claude/shell-snapshots/a.sh && eval 'python batch.py'\"";
+        assert_eq!(short("bash", shown), "python batch.py");
+        let plain = "python.exe C:/work/batch.py";
+        assert_eq!(short("python.exe", plain), "python batch.py");
     }
 }

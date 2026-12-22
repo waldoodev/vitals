@@ -111,6 +111,14 @@ pub fn fit(text: &str, width: usize) -> String {
     out
 }
 
+/// A number that stands for a long text. Only good for this run.
+pub fn hash(text: &str) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The last part of a path, whichever way its slashes lean.
 pub fn base_name(path: &str) -> &str {
     let trimmed = path.trim_matches(|c| c == '"' || c == '\'');
@@ -178,6 +186,7 @@ fn shell_body(text: &str) -> Option<String> {
     let b = text.as_bytes();
     let mut i = 0;
     let mut first = true;
+    let mut powershell = false;
     let mut previous = String::new();
     while i < b.len() {
         while i < b.len() && b[i].is_ascii_whitespace() {
@@ -197,11 +206,16 @@ fn shell_body(text: &str) -> Option<String> {
         }
         let word = text[start..i].trim_matches('"').to_ascii_lowercase();
         if first {
-            if !is_shell(base_name(&word)) {
+            let name = base_name(&word);
+            if !is_shell(name) {
                 return None;
             }
+            powershell = name.starts_with("powershell") || name.starts_with("pwsh");
             first = false;
             continue;
+        }
+        if powershell && matches!(word.as_str(), "-encodedcommand" | "-enc" | "-ec" | "-e") {
+            return decode_command(text[i..].split_whitespace().next()?);
         }
         if matches!(
             word.as_str(),
@@ -218,6 +232,118 @@ fn shell_body(text: &str) -> Option<String> {
             return None;
         }
         previous = word;
+    }
+    None
+}
+
+/// What PowerShell's `-EncodedCommand` runs: base64 of UTF-16 text.
+fn decode_command(text: &str) -> Option<String> {
+    let (mut bits, mut have) = (0u32, 0);
+    let mut bytes = Vec::with_capacity(text.len());
+    for c in text.trim_matches('"').trim_end_matches('=').bytes() {
+        let six = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u32::from(six);
+        have += 6;
+        if have >= 8 {
+            have -= 8;
+            bytes.push((bits >> have) as u8);
+            bits &= (1 << have) - 1;
+        }
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().map(|b| u16::from_le_bytes(*b)).collect();
+    String::from_utf16(&units)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+/// The single commands of a shell line: `a && b; c | d` gives `a`, `b` and
+/// `c`. What a pipe feeds is left out, and quotes hold together.
+pub fn statements(cmd: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut piped) = (0, false);
+    let mut quote: Option<char> = None;
+    let mut before = ' ';
+    let mut chars = cmd.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|n| n.1);
+        let last = std::mem::replace(&mut before, c);
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            // `2>&1` and `&>` redirect.
+            '&' if last == '>' || next == Some('>') => {}
+            ';' | '\n' | '&' | '|' => {
+                if !piped {
+                    out.push(cmd[start..i].trim());
+                }
+                piped = c == '|' && next != Some('|');
+                if next == Some(c) || (piped && next == Some('&')) {
+                    chars.next();
+                }
+                start = chars.peek().map_or(cmd.len(), |n| n.0);
+            }
+            _ => {}
+        }
+    }
+    if !piped {
+        out.push(cmd[start..].trim());
+    }
+    out.retain(|s| !s.is_empty());
+    out
+}
+
+/// Whether a shell line may leave a program running when it ends: `run &`.
+pub fn leaves_a_program(cmd: &str) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static QUOTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""[^"]*"|'[^']*'"#).expect("valid"));
+    // Not `a && b` or `2>&1`, and not PowerShell's `& "C:\a b\run.exe"`.
+    static ALONE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)[^&>|;{(\s][ \t]*&(?:[^&>]|$)",
+            r"|\b(?:nohup|setsid|start-process)\b"
+        ))
+        .expect("valid")
+    });
+    ALONE.is_match(&QUOTED.replace_all(cmd, "_"))
+}
+
+/// The program a single command runs: `X=1 timeout 60 "C:\a b\run.exe" -v`
+/// gives `run`.
+pub fn program_of(statement: &str) -> Option<String> {
+    let mut wrapped = false;
+    for word in split_words(statement) {
+        let name = base_name(&word).to_ascii_lowercase();
+        let name = name.strip_suffix(".exe").unwrap_or(&name);
+        let setting = word
+            .split_once('=')
+            .is_some_and(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+        let option = wrapped && word.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+        if setting || option {
+            continue;
+        }
+        if matches!(
+            name,
+            "timeout" | "time" | "nohup" | "env" | "exec" | "command"
+        ) {
+            wrapped = true;
+            continue;
+        }
+        return Some(name.to_owned());
     }
     None
 }
@@ -349,6 +475,67 @@ mod tests {
     fn text_is_cut_with_dots() {
         assert_eq!(fit("abcdef", 6), "abcdef");
         assert_eq!(fit("abcdefg", 6), "abc...");
+    }
+
+    #[test]
+    fn an_encoded_powershell_line_can_be_read() {
+        let line = "powershell.exe -NoProfile -EncodedCommand cAB5AHQAaABvAG4AIABqAG8AYgAuAHAAeQAgAC0ALQBuAGEAbQBlACAAIgBhACAAYgAiAA==";
+        assert_eq!(
+            inner_command(line).as_deref(),
+            Some("python job.py --name \"a b\"")
+        );
+        assert_eq!(inner_command("powershell -enc not*base64").as_deref(), None);
+        // For bash, -e means something else.
+        assert_eq!(inner_command("bash -e build.sh"), None);
+    }
+
+    #[test]
+    fn a_shell_line_is_taken_apart_into_commands() {
+        let s = |cmd| statements(cmd);
+        assert_eq!(s("a && b; c | d || e"), ["a", "b", "c", "e"]);
+        assert_eq!(s("make 2>&1 | tee x.log &> y"), ["make 2>&1"]);
+        assert_eq!(s("make |& tail -5; ls"), ["make", "ls"]);
+        assert_eq!(
+            s("echo 'a; b' && c \"d && e\""),
+            ["echo 'a; b'", "c \"d && e\""]
+        );
+        assert_eq!(s("a &\nb"), ["a", "b"]);
+        assert_eq!(s(" ; "), [""; 0]);
+        let p = |cmd| program_of(cmd);
+        assert_eq!(
+            p(r#""C:\Program Files\x\Run.exe" -v"#).as_deref(),
+            Some("run")
+        );
+        assert_eq!(
+            p("A=1 timeout -k 5 60 /usr/bin/make all").as_deref(),
+            Some("make")
+        );
+        assert_eq!(p("./train.sh lr=0.1").as_deref(), Some("train.sh"));
+        assert_eq!(p("A=1"), None);
+    }
+
+    #[test]
+    fn a_command_that_leaves_something_running_is_told_from_others() {
+        for cmd in [
+            "python job.py &",
+            "cd /d/x && python -u job.py > job.log 2>&1 &",
+            "(python job.py & )",
+            "nohup ./sync.sh",
+            "Start-Process python job.py",
+        ] {
+            assert!(leaves_a_program(cmd), "{cmd}");
+        }
+        for cmd in [
+            "cd /d/x && python job.py",
+            "make > make.log 2>&1",
+            "make &> make.log",
+            "make |& tail -5",
+            "curl \"http://localhost/?a=1&b=2\"",
+            "& \"C:\\a b\\run.exe\" job",
+            "cd x; & 'C:\\a b\\run.exe' job",
+        ] {
+            assert!(!leaves_a_program(cmd), "{cmd}");
+        }
     }
 
     #[test]

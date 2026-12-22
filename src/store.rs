@@ -37,13 +37,37 @@ pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
         .unwrap_or_default()
 }
 
-/// Writes through a temporary file, so a crash never leaves half a file.
+/// Writes through a temporary file, so a crash never leaves half a file. The
+/// file has the program's number in its name: several vitals may write at
+/// once.
 pub fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
-    let temp = path.with_extension("json.tmp");
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, path)
+    let temp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let written = std::fs::write(&temp, text).and_then(|()| std::fs::rename(&temp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().expect("a folder");
+        let file = dir.path().join("seen.json");
+        write_json(&file, &[1, 2]).expect("written");
+        assert_eq!(read_json::<Vec<u8>>(&file), [1, 2]);
+        // A folder with something in it stands where the file should go.
+        let taken = dir.path().join("taken.json");
+        std::fs::create_dir_all(taken.join("full")).expect("a folder");
+        assert!(write_json(&taken, &[3]).is_err());
+        let left = std::fs::read_dir(dir.path()).expect("the folder").count();
+        assert_eq!(left, 2);
+    }
 }

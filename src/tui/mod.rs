@@ -870,7 +870,7 @@ impl App {
             self.note = None;
         }
         match self.look {
-            Look::Sessions if self.bedside && self.job().is_some() => self.render_ward(frame),
+            Look::Sessions if self.bedside && self.job().is_some() => self.render_job_page(frame),
             Look::Sessions => self.render_sessions(frame),
             Look::Monitor => self.render_ward(frame),
             Look::Classic => self.render_classic(frame),

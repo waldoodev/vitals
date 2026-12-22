@@ -27,6 +27,8 @@ Fine: `NEW`, `LIVE` (printing), `BUSY` (working without printing), `WAIT` (quiet
 Needs a look: `STUCK`, `ASKING`, `TIMEOUT`, `ERRORS`, `OVER`, `LEFT`, `GHOST`, `CHECK`, `DIED`. The vitals-fix skill says what to do about each.
 Ended: `DONE`, `STOPPED`, `ENDED`.
 
+One look cannot see a hang. When a `QUIET` line says "One short look cannot tell if it works", ask again a few minutes later: Vitals goes on from the first look and then says `STUCK`, or that the job has done something since. `vitals wait` watches all the time and tells you at once.
+
 ## The window
 
 Plain `vitals` opens a live window. It needs a terminal, so don't run it yourself; tell the user they can type `vitals` to watch every job move, a bar a second.

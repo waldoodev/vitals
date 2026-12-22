@@ -5,16 +5,16 @@
 mod claude_code;
 mod matching;
 
-use super::{Found, Monitor, Origin, Session, Settings, is_vitals, tracker};
+use super::{ALONE_AFTER, Found, Job, Monitor, Origin, Session, Settings, is_vitals, tracker};
 use crate::{
-    agents,
+    agents, claude,
     procs::{Proc, Procs},
     util,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use claude_code::Window;
+use claude_code::{Window, same_command};
 use matching::best_command;
 pub use matching::squash;
 
@@ -22,6 +22,8 @@ impl Monitor {
     pub(super) fn discover(&mut self, now: i64) -> Vec<Found> {
         let windows = claude_code::windows(&self.settings, &self.procs, &mut self.transcripts, now);
         let mut scan = Scan::new(&self.procs, &self.settings, &self.open, now, &windows);
+        scan.jobs = &self.jobs;
+        scan.first_look = self.ticks == 1;
         for window in &windows {
             scan.claude_window(window);
         }
@@ -33,7 +35,41 @@ impl Monitor {
         scan.group_codex();
         self.sessions = scan.sessions;
         self.unsure = scan.unsure;
+        self.unlisted = scan.unlisted;
         scan.found
+    }
+
+    /// Why a program is in no job, for `vitals why-not`.
+    pub fn why_not(&self, pid: u32) -> &'static str {
+        let agent_at = |pid: u32| {
+            let session = self.sessions.iter().find(|s| s.pid == Some(pid));
+            let name = session.map(|s| s.agent.as_str());
+            name.or_else(|| agents::agent_of(self.procs.get(pid)?))
+        };
+        if agent_at(pid).is_some() {
+            return "it is an AI agent itself";
+        }
+        // The nearest agent above, and the program that one started.
+        let mut top = pid;
+        let agent = self.procs.ancestors(pid).into_iter().find_map(|above| {
+            let name = agent_at(above);
+            if name.is_none() {
+                top = above;
+            }
+            name.map(|name| (above, name))
+        });
+        let Some(top) = self.procs.get(top) else {
+            return "it has ended";
+        };
+        if agents::is_helper(top, agent) {
+            "it is part of an AI agent, or one of its tool servers"
+        } else if agent.is_some() {
+            "it has just started, or it is a shell the agent keeps ready"
+        } else if top.mark.is_some() {
+            "an AI agent started it, and what ran it has just ended. Ask again in a few seconds"
+        } else {
+            "as far as Vitals can see, no AI agent started it"
+        }
     }
 }
 
@@ -41,11 +77,16 @@ impl Monitor {
 struct Scan<'a> {
     procs: &'a Procs,
     settings: &'a Settings,
+    /// The jobs as the last look left them.
+    jobs: &'a [Job],
     open: &'a HashMap<u32, Vec<PathBuf>>,
+    /// Nobody has seen yet which files the programs write.
+    first_look: bool,
     now: i64,
     agents: BTreeMap<u32, &'static str>,
     placed: HashSet<u32>,
     unsure: HashSet<String>,
+    unlisted: Vec<u32>,
     sessions: Vec<Session>,
     found: Vec<Found>,
 }
@@ -69,11 +110,14 @@ impl<'a> Scan<'a> {
         Self {
             procs,
             settings,
+            jobs: &[],
             open,
+            first_look: false,
             now,
             agents,
             placed: HashSet::new(),
             unsure: HashSet::new(),
+            unlisted: Vec::new(),
             sessions: Vec::new(),
             found: Vec::new(),
         }
@@ -91,12 +135,13 @@ impl<'a> Scan<'a> {
     }
 
     fn children(&self, pid: u32) -> Vec<&'a Proc> {
+        let agent = self.agents.get(&pid).map(|&name| (pid, name));
         self.procs
             .descendants_direct(pid)
             .into_iter()
             .filter(|&id| self.available(id))
             .filter_map(|id| self.procs.get(id))
-            .filter(|p| self.settings.show_helpers || !agents::is_helper(p))
+            .filter(|p| self.settings.show_helpers || !agents::is_helper(p, agent))
             .collect()
     }
 
@@ -165,17 +210,18 @@ impl<'a> Scan<'a> {
                 .filter_map(|pid| self.procs.get(*pid))
                 .find_map(|p| util::inner_command(&p.cmd))
         } else {
-            util::inner_command(&root.cmd)
+            claude::command_in_shell(&root.cmd).or_else(|| util::inner_command(&root.cmd))
         };
         let show_main = origin == Origin::Child || util::is_shell(&root.name);
         let shown = inner
             .as_deref()
+            .filter(|line| !claude::is_wrapper(line))
             .or_else(|| {
                 main_pid
                     .filter(|&pid| show_main && pid != root.pid)
                     .and_then(|pid| self.procs.get(pid))
                     .map(|p| p.cmd.as_str())
-                    .filter(|cmd| !cmd.trim().is_empty())
+                    .filter(|cmd| !cmd.trim().is_empty() && !claude::is_wrapper(cmd))
             })
             .unwrap_or(&root.cmd);
         Found {
@@ -185,7 +231,7 @@ impl<'a> Scan<'a> {
             agent: agent.into(),
             believed_running: origin != Origin::Detached,
             origin,
-            title: util::short_command(shown),
+            title: title("", shown),
             command: inner.unwrap_or_else(|| root.cmd.clone()),
             root: Some(root.pid),
             pids,
@@ -213,8 +259,9 @@ impl<'a> Scan<'a> {
             .alive_list()
             .filter(|p| {
                 p.start >= oldest - 5
+                    && self.now - p.start >= ALONE_AFTER
                     && self.available(p.pid)
-                    && !agents::is_helper(p)
+                    && !agents::is_machinery(p)
                     && p.parent.is_none_or(|pp| !self.procs.alive(pp))
                     && p.mark.as_ref().is_none_or(|m| m.agent == "claude-code")
             })
@@ -224,7 +271,7 @@ impl<'a> Scan<'a> {
             if !self.available(root.pid) || self.inside_job(root.pid) {
                 continue;
             }
-            let Some((session, command)) = best_command(&root.cmd, root.start, &commands) else {
+            let Some((session, command)) = self.command_behind(root, &commands) else {
                 continue;
             };
             // A stale PID or a different window must not override a native mark.
@@ -250,6 +297,31 @@ impl<'a> Scan<'a> {
         }
     }
 
+    /// The command a program on its own came from. `cd x && python job.py &`
+    /// leaves a copy of Claude Code's shell around the job. That one goes by
+    /// the command in it, or if it does not show that, by what runs inside.
+    fn command_behind<'c>(
+        &self,
+        root: &Proc,
+        commands: &[(&'c str, &'c claude::Command)],
+    ) -> Option<(&'c str, &'c claude::Command)> {
+        if !claude::is_wrapper(&root.cmd) {
+            return best_command(&root.cmd, root.start, commands);
+        }
+        if let Some(line) = claude::command_in_shell(&root.cmd) {
+            let same = commands
+                .iter()
+                .filter(|(_, c)| c.at <= root.start + 5 && same_command(&c.command, &line));
+            return same.max_by_key(|(_, c)| c.at).copied();
+        }
+        let inside: Vec<&str> = (self.procs.descendants(root.pid).iter())
+            .filter_map(|pid| self.procs.get(*pid))
+            .map(|p| p.cmd.as_str())
+            .filter(|cmd| !claude::is_wrapper(cmd))
+            .collect();
+        best_command(&inside.join(" ; "), root.start, commands)
+    }
+
     fn owner(&self, root: &Proc, agent: &str, pid: u32) -> Option<&str> {
         self.sessions
             .iter()
@@ -271,10 +343,11 @@ impl<'a> Scan<'a> {
             .alive_list()
             .filter(|p| {
                 unplaced(p)
-                // Git Bash may briefly leave a task without its launcher.
-                && self.now - p.start >= 10
-                && !agents::is_helper(p)
-                && p.parent.and_then(|pid| self.procs.get(pid)).is_none_or(|pp| !unplaced(pp))
+                    && self.now - p.start >= ALONE_AFTER
+                    && !agents::is_helper(p, None)
+                    && p.parent
+                        .and_then(|pid| self.procs.get(pid))
+                        .is_none_or(|pp| !unplaced(pp))
             })
             .collect();
         roots.sort_unstable_by_key(|p| p.pid);
@@ -341,11 +414,15 @@ impl<'a> Scan<'a> {
         if self.settings.show_helpers {
             return;
         }
+        let procs = self.procs;
         self.found.retain(|f| {
-            (!is_vitals(&f.command) && !is_vitals(&f.title))
+            // Claude Code's wrapper does not say what it runs.
+            let itself = is_vitals(&f.command)
+                || claude::is_wrapper(&f.command) && only_vitals(procs, &f.pids);
+            !itself
                 || f.pids
                     .iter()
-                    .any(|pid| self.procs.get(*pid).is_some_and(tracker))
+                    .any(|pid| procs.get(*pid).is_some_and(tracker))
         });
     }
 
@@ -389,8 +466,13 @@ impl<'a> Scan<'a> {
                 last_activity: None,
             });
         }
+        // Shown only while something runs under them.
         self.sessions.retain(|s| {
-            !hosts.contains(&s.key)
+            let server = s
+                .pid
+                .and_then(|pid| self.procs.get(pid))
+                .is_some_and(agents::is_server);
+            !(server || hosts.contains(&s.key))
                 || self
                     .found
                     .iter()
@@ -418,10 +500,26 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// Whether vitals itself is all that runs there: a hook or `vitals wait`.
+fn only_vitals(procs: &Procs, pids: &[u32]) -> bool {
+    let mut programs = pids
+        .iter()
+        .filter_map(|pid| procs.get(*pid))
+        .filter(|p| p.alive && !util::is_shell(&p.name))
+        .peekable();
+    programs.peek().is_some()
+        && programs.all(|p| {
+            let name = p.name.to_ascii_lowercase();
+            matches!(name.as_str(), "vitals" | "vitals.exe") && !tracker(p)
+        })
+}
+
 fn title(description: &str, command: &str) -> String {
-    if description.trim().is_empty() {
-        util::short_command(command)
-    } else {
+    if !description.trim().is_empty() {
         description.trim().to_owned()
+    } else if claude::is_wrapper(command) {
+        "a shell command".into()
+    } else {
+        util::short_command(command)
     }
 }

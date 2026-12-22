@@ -139,6 +139,30 @@ pub fn apply(home: &Path, undo: bool) -> Vec<String> {
     said
 }
 
+/// Brings the skills that are there up to date, after an update of vitals.
+/// It adds none, and leaves the hook and all other files alone.
+pub fn refresh(home: &Path) -> Vec<String> {
+    let mut said = Vec::new();
+    for (agent, dir) in places(home) {
+        let mut changed = Vec::new();
+        for (name, text) in SKILLS {
+            let file = dir.join(name).join("SKILL.md");
+            let old = std::fs::read_to_string(&file).unwrap_or_default();
+            if is_ours(&old, name) && old != text && std::fs::write(&file, text).is_ok() {
+                changed.push(name);
+            }
+        }
+        if !changed.is_empty() {
+            said.push(format!(
+                "{agent}: brought {} up to date in {}",
+                changed.join(", "),
+                dir.display()
+            ));
+        }
+    }
+    said
+}
+
 /// The task id of a command Claude Code sent to the background, from what a
 /// PostToolUse hook is given: asked for with `run_in_background`, or moved
 /// there because it took too long.
@@ -386,6 +410,34 @@ mod tests {
         assert!(said[0].contains("took out 4"), "{said:?}");
         assert!(!wait.exists());
         assert!(mine.exists());
+    }
+
+    /// What an installer does after an update. Only skills that vitals wrote
+    /// and that are still there change.
+    #[test]
+    fn refresh_updates_the_skills_that_are_there_and_adds_nothing() {
+        let home = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(home.path().join(".claude")).unwrap();
+        assert!(refresh(home.path()).is_empty());
+        assert!(!home.path().join(".claude/skills").exists());
+        let skill = |name: &str| home.path().join(format!(".claude/skills/{name}/SKILL.md"));
+        for name in ["vitals-wait", "vitals-fix"] {
+            std::fs::create_dir_all(skill(name).parent().unwrap()).unwrap();
+        }
+        let old = "---\nname: vitals-wait\ndescription: from an older version\n---\n";
+        std::fs::write(skill("vitals-wait"), old).unwrap();
+        // Somebody's own skill that only has the same folder name.
+        let own = "---\nname: my-fix\ndescription: mine\n---\n";
+        std::fs::write(skill("vitals-fix"), own).unwrap();
+        let said = refresh(home.path());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("vitals-wait up to date"), "{said:?}");
+        let now = |name: &str| std::fs::read_to_string(skill(name)).unwrap();
+        assert_eq!(now("vitals-wait"), SKILLS[0].1);
+        assert_eq!(now("vitals-fix"), own);
+        assert!(!skill("vitals-check").exists());
+        assert!(!home.path().join(".claude/settings.json").exists());
+        assert!(refresh(home.path()).is_empty());
     }
 
     #[test]

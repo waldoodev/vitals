@@ -118,6 +118,10 @@ stage=""
 say "Vitals is installed ($version): $BIN/vitals"
 if [ "${VITALS_SETUP:-}" = 1 ]; then
     "$BIN/vitals" setup
+else
+    # Skills from an earlier setup are brought up to date. An old version,
+    # asked for by its number, cannot do that: then they stay as they are.
+    "$BIN/vitals" setup --refresh 2> /dev/null || true
 fi
 case ":$PATH:" in
     *":$BIN:"*) ;;

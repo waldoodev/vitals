@@ -1,16 +1,25 @@
 //! Assign one state with a reason. The order here determines which alert
 //! wins when, for example, a scheduled job is also waiting for input.
 use super::{
-    ASK_AFTER, Job, Kind, LEFT_AFTER, Origin, OutLine, State, TaskKind, recent, recent_between,
+    ASK_AFTER, Job, Kind, LEFT_AFTER, Origin, OutLine, Second, State, TaskKind, Trouble, recent,
+    recent_between, signs::Sign,
 };
 use crate::{classify, sys, util};
 
+/// This much silence from before a job was watched goes without saying.
+const UNWATCHED: i64 = 60;
+
 /// How long with no sign of life before a job counts as stuck: at least
-/// the base, and three times the longest quiet stretch it came back from.
+/// the base, and three times the longest quiet stretch it came back from or
+/// pauses for (`sleep 1800`) again and again.
 pub fn stuck_after(job: &Job, base: i64) -> i64 {
+    let rhythm = match job.pauses.count {
+        0 | 1 => job.longest_gap,
+        _ => job.longest_gap.max(job.pauses.longest),
+    };
     let threshold = match job.interval {
         Some(s) => base.max(s + crate::cadence::grace(s)),
-        None => base.max((job.longest_gap * 3).min(4 * 3600)),
+        None => base.max((rhythm * 3).min(4 * 3600)),
     };
     match (job.next_check, job.last_life) {
         (Some(due), Some(last)) if due > last => {
@@ -41,8 +50,8 @@ pub(super) fn loops_wait_for_work(jobs: &mut [Job]) {
             continue;
         };
         let why = format!(
-            "Repeating '{}' while \"{}\" is still active. The loop may be waiting for that job.",
-            wait.command,
+            "Repeating {} while \"{}\" is still active. The loop may be waiting for that job.",
+            wait.what(),
             util::fit(&work.title, 50)
         );
         jobs[index].state = State::Quiet;
@@ -119,23 +128,9 @@ pub(super) fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
             ),
         );
     }
-    // A job discovered halfway through a pause may have started hours
-    // earlier. Process age alone is not a measurement of idle time.
-    let opaque = !job.seen_life
-        && job.last_output.is_none()
-        && job.longest_gap == 0
-        && job.outputs.is_empty()
-        && job.sleeping.is_none()
-        && job.looping.is_none()
-        && remote == 0;
-    let observed_silence = if opaque {
-        silence.min((now - job.first_seen).max(0))
-    } else {
-        silence
-    };
-
-    if observed_silence >= threshold && !serving {
-        return stalled(job, observed_silence, printed_ago, remote, &left, orphan);
+    let watched = job.watched_silence(now, silence);
+    if watched >= threshold && !serving {
+        return stalled(job, silence, watched, printed_ago, remote, &left, orphan);
     }
     if let Some(alert) = runtime_alert(job, now, serving, orphan) {
         return alert;
@@ -147,13 +142,20 @@ pub(super) fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
         return printing(job, now, orphan);
     }
     // A server ticks over a little all the time: that is not work.
-    if silence <= 30 && !(serving && job.cpu < 10.0) {
-        let why = if job.cpu >= 1.0 {
-            format!("working without printing: processor {:.0}%.", job.cpu)
-        } else {
-            "working without printing: reading and writing files.".to_string()
+    if let Some(sign) = job.sign
+        && silence <= 30
+        && !(serving && job.cpu < 10.0)
+    {
+        let why = match sign {
+            _ if job.cpu >= 1.0 => format!("processor {:.0}%", job.cpu),
+            // Text output was shown above: this is a data file growing.
+            Sign::Output | Sign::Disk => "reading and writing files".into(),
+            _ => "a little at a time".into(),
         };
-        return (State::Busy, format!("{why}{orphan}"));
+        return (
+            State::Busy,
+            format!("working without printing: {why}.{orphan}"),
+        );
     }
 
     if serving {
@@ -163,7 +165,7 @@ pub(super) fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
         .interval
         .or_else(|| job.next_check.map(|t| (t - last_life).max(0)))
     {
-        let left = threshold - observed_silence;
+        let left = threshold - watched;
         if left > 0 && seconds > 0 {
             return (
                 State::Quiet,
@@ -175,21 +177,51 @@ pub(super) fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
             );
         }
     }
-    if opaque && silence > observed_silence {
-        return (
-            State::Quiet,
-            format!(
-                "No output visible. Watching for {}. Set an expected interval if this job sleeps.",
-                util::dur(observed_silence)
+    if silence > watched + UNWATCHED {
+        // It was quiet before anybody looked. That may be a hang or a pause:
+        // only the time it was watched can tell.
+        if job.cpu >= 1.0 && !serving {
+            return (
+                State::Busy,
+                format!(
+                    "working without printing: processor {:.0}%.{orphan}",
+                    job.cpu
+                ),
+            );
+        }
+        let printed = if job.outputs.iter().any(|o| !o.binary) {
+            format!("no output for {}", util::dur(printed_ago))
+        } else {
+            "no output visible".into()
+        };
+        let state = if remote == 0 {
+            State::Quiet
+        } else {
+            State::Wait
+        };
+        let why = match job.worked_since {
+            Some(at) if watched < UNWATCHED => format!(
+                "{printed}, but it has done something since the last look {} ago.",
+                util::dur(now - at)
             ),
-        );
+            _ if watched < 5 => format!(
+                "{printed}. One short look cannot tell if it works. Called stuck after {} with no sign of life.",
+                util::dur(threshold)
+            ),
+            _ => format!(
+                "{printed}. No sign of life in the {} it was watched. Called stuck after {} of that.",
+                util::dur(watched),
+                util::dur(threshold)
+            ),
+        };
+        return (state, format!("{why}{left}{orphan}"));
     }
     if let Some(l) = &job.looping {
         return (
             State::Quiet,
             format!(
-                "waits in a loop: runs `{}` again and again, no output for {}. Called stuck after {}.{left}{orphan}",
-                l.command,
+                "waits in a loop: runs {} again and again, no output for {}. Called stuck after {}.{left}{orphan}",
+                l.what(),
                 util::dur(printed_ago),
                 util::dur(threshold)
             ),
@@ -220,26 +252,46 @@ pub(super) fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
 fn stalled(
     job: &Job,
     silence: i64,
+    watched: i64,
     printed_ago: i64,
     remote: usize,
     left: &str,
     orphan: &str,
 ) -> (State, String) {
     if let Some(l) = &job.looping {
+        let times = if l.long {
+            format!("seen {} times", l.times)
+        } else {
+            format!("{} times in the last 2 minutes", l.times)
+        };
         return (
             State::Stuck,
             format!(
-                "no output for {}: it only runs `{}` again and again ({} times in the last 2 minutes). A wait loop: what it waits for has not happened, and may never.{left}{orphan}",
+                "no output for {}: it only runs {} again and again ({times}). A wait loop: what it waits for has not happened, and may never.{left}{orphan}",
                 util::dur(printed_ago),
-                l.command,
-                l.times
+                l.what(),
             ),
         );
     }
-    let what = if job.outputs.iter().any(|o| !o.binary) {
-        "no output, no processor, no disk"
+    let prints = job.outputs.iter().any(|o| !o.binary);
+    let what = if job.pids.is_empty() {
+        format!("nothing new in its transcript for {}", util::dur(silence))
+    } else if !prints {
+        format!(
+            "no processor, no disk, no growing files for {}",
+            util::dur(watched)
+        )
+    } else if silence > watched + UNWATCHED {
+        format!(
+            "no output for {}, and no processor or disk in the {} it was watched",
+            util::dur(printed_ago),
+            util::dur(watched)
+        )
     } else {
-        "no processor, no disk, no growing files"
+        format!(
+            "no output, no processor, no disk for {}",
+            util::dur(silence)
+        )
     };
     let net = match remote {
         0 => String::new(),
@@ -256,10 +308,7 @@ fn stalled(
             .unwrap_or_default(),
         n => format!(" {n} open connections. Check for calls with no timeout."),
     };
-    (
-        State::Stuck,
-        format!("{what} for {}.{net}{left}{orphan}", util::dur(silence)),
-    )
+    (State::Stuck, format!("{what}.{net}{left}{orphan}"))
 }
 
 fn runtime_alert(job: &Job, now: i64, serving: bool, orphan: &str) -> Option<(State, String)> {
@@ -286,10 +335,7 @@ fn runtime_alert(job: &Job, now: i64, serving: bool, orphan: &str) -> Option<(St
         && now - done >= LEFT_AFTER
     {
         let doing = match &job.looping {
-            Some(l) => format!(
-                " It only runs `{}` again and again: a wait loop.",
-                l.command
-            ),
+            Some(l) => format!(" It only runs {} again and again: a wait loop.", l.what()),
             None => String::new(),
         };
         return Some((
@@ -304,7 +350,17 @@ fn runtime_alert(job: &Job, now: i64, serving: bool, orphan: &str) -> Option<(St
     None
 }
 
+/// Whether trouble came more than once. A single line can sum up a lot ("56
+/// ok, 7 timeouts"): that is a report until the next one says more.
+fn goes_on(job: &Job, second: fn(&Second) -> u32, line: fn(&Trouble) -> u32) -> bool {
+    let mut seconds = job.seconds.iter().filter(|s| second(s) > 0);
+    let mut lines = job.lines.iter().filter(|l| line(&l.trouble) > 0);
+    seconds.nth(1).is_some() || lines.nth(1).is_some()
+}
+
 fn repeated_errors(job: &Job, now: i64, orphan: &str) -> Option<(State, String)> {
+    let timeouts_go_on = || goes_on(job, |s| s.timeouts, |t| t.timeouts);
+    let errors_go_on = || goes_on(job, |s| s.errors, |t| t.errors.max(t.ratelimits));
     if now - job.first_seen < 300 {
         // Not watched for five minutes yet: its last lines, the ones from
         // before vitals looked too, say how it has been going.
@@ -316,28 +372,21 @@ fn repeated_errors(job: &Job, now: i64, orphan: &str) -> Option<(State, String)>
             .filter(|l| now - l.at < 300)
             .collect();
         let fresh = tail.first().is_some_and(|l| now - l.at <= 120);
-        let timeouts = tail.iter().filter(|l| l.kind == Kind::Timeout).count();
-        let errors = tail
-            .iter()
-            .filter(|l| matches!(l.kind, Kind::Error | Kind::RateLimit))
-            .count();
-        if fresh && timeouts >= 3 {
+        let mut trouble = Trouble::NONE;
+        for line in &tail {
+            trouble += line.trouble;
+        }
+        let timeouts = trouble.timeouts;
+        let errors = trouble.errors.saturating_add(trouble.ratelimits);
+        let among = format!("in its last {} lines", tail.len());
+        if fresh && timeouts >= 3 && timeouts_go_on() {
             return Some((
                 State::Timeouts,
-                format!(
-                    "{timeouts} of its last {} lines are timeouts.{orphan}",
-                    tail.len()
-                ),
+                format!("{timeouts} timeouts {among}.{orphan}"),
             ));
         }
-        if fresh && errors >= 5 {
-            return Some((
-                State::Errors,
-                format!(
-                    "{errors} of its last {} lines are errors.{orphan}",
-                    tail.len()
-                ),
-            ));
+        if fresh && errors >= 5 && errors_go_on() {
+            return Some((State::Errors, format!("{errors} errors {among}.{orphan}")));
         }
     }
     let five = recent(job, 300);
@@ -351,12 +400,15 @@ fn repeated_errors(job: &Job, now: i64, orphan: &str) -> Option<(State, String)>
     } else {
         "5 minutes".to_string()
     };
-    if five.timeouts >= 3 {
-        let trend = if five.timeouts > before.timeouts * 3 / 2 + 1 {
+    let trend = |now: u32, before: u32| {
+        if u64::from(now) > u64::from(before) * 3 / 2 + 1 {
             ", and rising"
         } else {
             ""
-        };
+        }
+    };
+    if five.timeouts >= 3 && timeouts_go_on() {
+        let trend = trend(five.timeouts, before.timeouts);
         let retries = if five.retries > 0 {
             format!(", {} retries", five.retries)
         } else {
@@ -370,12 +422,8 @@ fn repeated_errors(job: &Job, now: i64, orphan: &str) -> Option<(State, String)>
             ),
         ));
     }
-    if five.errors >= 5 {
-        let trend = if five.errors > before.errors * 3 / 2 + 1 {
-            ", and rising"
-        } else {
-            ""
-        };
+    if five.errors >= 5 && errors_go_on() {
+        let trend = trend(five.errors, before.errors);
         return Some((
             State::Errors,
             format!("{} errors in the last {span}{trend}.{orphan}", five.errors),
@@ -393,10 +441,10 @@ fn printing(job: &Job, now: i64, orphan: &str) -> (State, String) {
     } else {
         "minute".to_string()
     };
-    let text = if per_minute == 0 {
-        "printed a moment ago.".to_string()
-    } else {
-        format!("printing: {per_minute} lines in the last {span}.")
+    let text = match per_minute {
+        0 => "printed a moment ago.".to_string(),
+        1 => format!("printing: 1 line in the last {span}."),
+        n => format!("printing: {n} lines in the last {span}."),
     };
     (State::Live, format!("{text}{orphan}"))
 }
@@ -512,21 +560,20 @@ fn finished(job: &Job, ended: i64) -> (State, String) {
     // Stopped on purpose: how it went up to then is news, not a warning.
     let stopped_on_purpose = stopped_by.is_some();
     if !subagent && !foreground {
-        let [mut timeouts, mut limits, mut errors] = job.earlier_errors;
+        let mut trouble = job.earlier_trouble;
         let mut first: Option<&OutLine> = None;
         for line in &job.lines {
-            // Claude Code's own mark when a task is stopped.
-            if line.text.trim() == "[killed]" {
-                continue;
+            trouble += line.trouble;
+            if line.trouble.failures() > 0 {
+                first.get_or_insert(line);
             }
-            match line.kind {
-                Kind::Timeout => timeouts += 1,
-                Kind::RateLimit => limits += 1,
-                Kind::Error => errors += 1,
-                _ => continue,
-            }
-            first.get_or_insert(line);
         }
+        let Trouble {
+            timeouts,
+            ratelimits,
+            errors,
+            ..
+        } = trouble;
         if stopped_on_purpose {
             let parts: Vec<String> = [(timeouts, "timeout"), (errors, "error")]
                 .iter()
@@ -538,11 +585,11 @@ fn finished(job: &Job, ended: i64) -> (State, String) {
             }
             return (State::Stopped, text);
         }
-        if timeouts + limits + errors > 0 || no_answer || asked.is_some() {
+        if trouble.failures() > 0 || no_answer || asked.is_some() {
             let mut parts = Vec::new();
             for (n, word) in [
                 (timeouts, "timeout"),
-                (limits, "rate limit"),
+                (ratelimits, "rate limit"),
                 (errors, "error"),
             ] {
                 if n > 0 {

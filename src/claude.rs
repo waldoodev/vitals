@@ -345,6 +345,9 @@ impl Transcript {
             return;
         }
         let at = at.or(self.last_line_at).unwrap_or(0);
+        if has(Needle::ToolResult) {
+            self.answers(raw);
+        }
         if has(Needle::Notification)
             && let Ok(v) = serde_json::from_slice::<Value>(raw)
         {
@@ -390,6 +393,25 @@ impl Transcript {
         }
         if status {
             self.task_status(&v, at);
+        }
+    }
+
+    /// A result has come back. Its line holds the whole output, so only the
+    /// number of the command is looked up in it.
+    fn answers(&mut self, raw: &[u8]) {
+        for at in memchr::memmem::find_iter(raw, TOOL_RESULT) {
+            let id = &raw[at + TOOL_RESULT.len()..];
+            let Some(end) = memchr::memchr(b'"', id) else {
+                return;
+            };
+            if let Some(command) = self
+                .commands
+                .iter_mut()
+                .rev()
+                .find(|c| c.id.as_bytes() == &id[..end])
+            {
+                command.answered = true;
+            }
         }
     }
 
@@ -693,7 +715,11 @@ enum Needle {
     TaskStatus,
     Stopped,
     Killed,
+    ToolResult,
 }
+
+/// Inside a text the quotes would be escaped, so this is never a quotation.
+const TOOL_RESULT: &[u8] = b"\"tool_use_id\":\"";
 
 static NEEDLES: LazyLock<AhoCorasick> = LazyLock::new(|| {
     AhoCorasick::new([
@@ -708,6 +734,7 @@ static NEEDLES: LazyLock<AhoCorasick> = LazyLock::new(|| {
         "\"type\":\"task_status\"",
         "Successfully stopped task",
         "Successfully killed shell",
+        "\"tool_use_id\":\"",
     ])
     .expect("valid")
 });
@@ -792,12 +819,25 @@ pub fn summarize_line(line: &str) -> Vec<String> {
     out
 }
 
-/// Whether a command line is Claude Code's shell wrapper, which reads the
-/// real command from stdin and so does not show it.
+/// Whether a command line is Claude Code's shell wrapper, which gets the
+/// real command on stdin or in a variable and so does not show it.
 pub fn is_wrapper(cmdline: &str) -> bool {
-    cmdline.contains("__claude_line")
-        || cmdline.contains("__CLAUDE_MARK_PATH")
+    [
+        "__claude",
+        "__CLAUDE",
+        "CLAUDE_CODE_SHELL",
+        "shell-snapshots",
+    ]
+    .iter()
+    .any(|mark| cmdline.contains(mark))
         || cmdline.to_ascii_lowercase().contains("conhost.exe")
+}
+
+/// Whether a shell was started to be ready for the next command. It reads
+/// the command when there is one, and ends after some 15 seconds without.
+/// So it can be older than what it runs, and may never run anything.
+pub fn waits_for_a_command(cmdline: &str) -> bool {
+    cmdline.contains("__claude_line")
 }
 
 /// Extract the command from a Claude Code `bash -c "... eval '<command>' ..."` wrapper.
@@ -924,6 +964,23 @@ mod tests {
             r#"{"type":"user","timestamp":"2026-12-19T04:44:01.000Z","message":{"content":[{"tool_use_id":"toolu_2","type":"tool_result","content":"<task-notification>\n<task-id>bfake2</task-id>\n<status>completed</status>\n</task-notification>"}]}}"#,
         ]);
         assert!(t.tasks.is_empty(), "{:?}", t.tasks.keys());
+    }
+
+    #[test]
+    fn a_command_is_answered_when_its_result_is_there() {
+        let t = transcript(&[
+            r#"{"type":"assistant","timestamp":"2026-12-18T17:31:10.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}},{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"cat notes.jsonl"}},{"type":"tool_use","id":"toolu_3","name":"PowerShell","input":{"command":"Get-Date"}}]}}"#,
+            // The output of a command may quote a transcript.
+            r#"{"type":"user","timestamp":"2026-12-18T17:31:12.000Z","message":{"content":[{"tool_use_id":"toolu_2","type":"tool_result","content":"{\"tool_use_id\":\"toolu_1\"}","is_error":false}]},"toolUseResult":{"stdout":"{\"tool_use_id\":\"toolu_1\"}","interrupted":false}}"#,
+        ]);
+        let answered: Vec<bool> = t.commands.iter().map(|c| c.answered).collect();
+        assert_eq!(answered, [false, true, false]);
+        let t = transcript(&[
+            r#"{"type":"assistant","timestamp":"2026-12-18T17:31:10.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"sleep 1"}},{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"sleep 2"}}]}}"#,
+            // Two results in one line.
+            r#"{"type":"user","timestamp":"2026-12-18T17:31:12.000Z","message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"ok"},{"tool_use_id":"toolu_2","type":"tool_result","content":"ok"}]}}"#,
+        ]);
+        assert!(t.commands.iter().all(|c| c.answered));
     }
 
     #[test]

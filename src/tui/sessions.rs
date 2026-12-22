@@ -397,6 +397,58 @@ impl App {
         2
     }
 
+    /// Everything about one job, under the same header and with the same
+    /// words and colours as the list it was opened from.
+    pub(super) fn render_job_page(&mut self, frame: &mut Frame) {
+        let a = frame.area();
+        fill(frame.buffer_mut(), a, BG);
+        if a.width < 70 || a.height < 18 {
+            let note = "This page needs a window of 70 × 18. Esc goes back.";
+            put_text(frame.buffer_mut(), 1, 0, a.width, note, ink(CYAN));
+            return;
+        }
+        let sessions = self
+            .rows()
+            .iter()
+            .filter(|r| matches!(r, Row::Session(_)))
+            .count();
+        let top = self.session_header(frame.buffer_mut(), a, sessions) + 1;
+        let end = a.bottom();
+        let body = Rect::new(1, top, a.width - 2, end - top - 2);
+        self.ward_bedside(frame, body);
+        super::ward::repaint(frame.buffer_mut(), body);
+        let buf = frame.buffer_mut();
+        fill(buf, row(a, end - 2), PANEL);
+        if let Some((msg, _)) = &self.note {
+            put_text(buf, 2, end - 2, a.width, msg, strong(YELLOW));
+        } else if self.sending {
+            let text = "Waiting for confirmation…";
+            put_text(buf, 2, end - 2, a.width, text, ink(CYAN));
+        } else {
+            let hint = "↑↓ Other jobs   PgUp PgDn Older and newer output   $ Token savings";
+            put_text(buf, 2, end - 2, a.width - 1, hint, ink(DIM));
+        }
+        let job = self.job();
+        let running = job.is_some_and(|j| Filter::Running.keeps(j));
+        let open = job.is_some_and(|j| j.state.alarming() && !j.dismissed);
+        let mut x = 1;
+        for (label, key, color, cmd, shown) in [
+            ("Back", "Esc", TEXT, Cmd::Back, true),
+            ("Ping", "P", CYAN, Cmd::Ping, true),
+            ("Interval", "I", BLUE, Cmd::Interval, running),
+            ("Time limit", "L", YELLOW, Cmd::Limit, running),
+            ("Stop", "S", RED, Cmd::Stop, running),
+            ("I know", "D", DIM, Cmd::Dismiss, open),
+            ("Help", "?", DIM, Cmd::Help, true),
+            ("Quit", "Q", DIM, Cmd::Quit, true),
+        ] {
+            let width = (label.len() + key.len() + 7) as u16;
+            if shown && x + width <= a.width {
+                x += self.button(frame, x, end - 1, label, key, color, cmd) + 1;
+            }
+        }
+    }
+
     pub(super) fn render_sessions(&mut self, frame: &mut Frame) {
         self.bedside = false;
         let a = frame.area();
@@ -422,8 +474,15 @@ impl App {
         if a.height >= 23 && rows.len() + 10 <= end as usize {
             top += 1;
         }
-        let expanded = end >= 18 && w >= 62;
-        let detail = end - if expanded { 5 } else { 4 };
+        // About the picked job: its name with the progress beside it, then
+        // the reason. In a narrow window the progress goes under the name.
+        let stacked = w < 62 && end >= 24;
+        let about = match () {
+            _ if stacked => 5,
+            _ if end >= 18 && w >= 62 => 3,
+            _ => 2,
+        };
+        let detail = end - 2 - about;
         let state = w - if w >= 78 { 22 } else { 10 };
         let activity = if w >= 100 {
             ((w - 84) / 2).clamp(12, 24)
@@ -443,6 +502,21 @@ impl App {
             w * 43 / 100
         };
         let trace_x = state - activity - 2;
+        // The bars leave room for the longest count, so that either every
+        // row shows its numbers or none does.
+        let longest = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Job(i) => self.snap.jobs[*i].progress.as_ref(),
+                _ => None,
+            })
+            .filter_map(|p| p.done.zip(p.total))
+            .map(|(n, t)| format!("{n}/{t}").len() as u16)
+            .max();
+        let beside = longest
+            .map(|text| edge.saturating_sub(mid + 7 + text))
+            .filter(|bar| *bar >= 8);
+        let bar = beside.unwrap_or(edge.saturating_sub(mid + 6)).min(18);
         put(buf, 2, top, mid, "SESSION / JOB", ink(DIM));
         put(buf, mid, top, edge, "PROGRESS", ink(DIM));
         if activity > 0 {
@@ -648,9 +722,8 @@ impl App {
                         if picked { strong(TEXT) } else { ink(TEXT) },
                     );
                     if let Some(p) = &j.progress {
-                        let room = edge.saturating_sub(mid + 6);
-                        if room >= 5 {
-                            let size = room.min(18);
+                        if bar >= 5 {
+                            let size = bar;
                             let full = (size * u16::from(p.percent)) / 100;
                             let tone = if j.needs_you() || flat { c } else { GREEN };
                             put(buf, mid, y, edge, &"━".repeat(size as usize), ink(LINE));
@@ -666,11 +739,10 @@ impl App {
                                 &format!("{:>3}%", p.percent),
                                 strong(TEXT),
                             );
-                            if let Some((n, t)) = p.done.zip(p.total) {
-                                let s = format!("  {n}/{t}");
-                                if at + s.len() as u16 <= edge {
-                                    put(buf, at, y, edge, &s, ink(DIM));
-                                }
+                            if let Some((n, t)) = p.done.zip(p.total)
+                                && beside.is_some()
+                            {
+                                put(buf, at, y, edge, &format!("  {n}/{t}"), ink(DIM));
                             }
                         } else {
                             put(buf, mid, y, edge, &format!("{}%", p.percent), strong(TEXT));
@@ -744,25 +816,32 @@ impl App {
             } else {
                 classic_color(j.state)
             };
-            let x = put_text(buf, 2, detail, w / 2, &label(j), strong(CYAN));
+            let name_end = if stacked { w - 1 } else { w / 2 };
+            let x = put_text(buf, 2, detail, name_end, &label(j), strong(CYAN));
             let reading = if j.progress.is_some() {
                 reading(j, now)
             } else {
                 super::classic::reading(j, now).0
             };
-            put_text(buf, x + 2, detail, w - 1, &reading, ink(TEXT));
-            let lines = wrap(&diagnosis(j, now), (w - 4) as usize);
-            let available = if expanded { 2 } else { 1 };
-            for dy in 0..=available {
-                put(buf, 0, detail + dy, w, "▎", ink(tone));
+            let reason = if stacked {
+                put_text(buf, 2, detail + 1, w - 1, &reading, ink(TEXT));
+                detail + 2
+            } else {
+                put_text(buf, x + 2, detail, w - 1, &reading, ink(TEXT));
+                detail + 1
+            };
+            for y in detail..detail + about {
+                put(buf, 0, y, w, "▎", ink(tone));
             }
-            for (i, line) in lines.iter().take(available as usize).enumerate() {
-                let line = if i + 1 == available as usize && lines.len() > i + 1 {
+            let lines = wrap(&diagnosis(j, now), (w - 4) as usize);
+            let available = (detail + about - reason) as usize;
+            for (i, line) in lines.iter().take(available).enumerate() {
+                let line = if i + 1 == available && lines.len() > i + 1 {
                     format!("{line}…")
                 } else {
                     line.clone()
                 };
-                put_text(buf, 2, detail + 1 + i as u16, w - 1, &line, ink(TEXT));
+                put_text(buf, 2, reason + i as u16, w - 1, &line, ink(TEXT));
             }
         } else if let Some(s) = self.focused_session() {
             put_text(

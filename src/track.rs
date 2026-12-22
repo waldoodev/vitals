@@ -1,6 +1,7 @@
 //! Optional tee for programs whose output would be private to the agent.
 //! Only the latest numeric observation is shared with another Vitals process.
-use crate::{progress::Progress, store, util};
+use crate::progress::{Counters, Progress};
+use crate::{store, util};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -25,13 +26,14 @@ pub fn read(home: &Path, pid: u32, started: i64) -> Option<Option<Progress>> {
 #[derive(Default)]
 struct Stream {
     pending: Vec<u8>,
+    counters: Counters,
 }
 impl Stream {
     fn feed(&mut self, bytes: &[u8], slot: &mut Option<Progress>, source: usize, at: i64) {
         for &b in bytes {
             if b == b'\n' || b == b'\r' {
                 let line = util::strip_ansi(&String::from_utf8_lossy(&self.pending));
-                Progress::observe(slot, &line, at, source);
+                self.counters.read(slot, &line, at, source);
                 self.pending.clear();
             } else if self.pending.len() < 4096 {
                 self.pending.push(b)
@@ -40,7 +42,7 @@ impl Stream {
         // tqdm redraws with a leading carriage return and no line ending.
         if self.pending.contains(&b'%') {
             let line = util::strip_ansi(&String::from_utf8_lossy(&self.pending));
-            Progress::observe(slot, &line, at, source);
+            self.counters.read(slot, &line, at, source);
         }
     }
 }

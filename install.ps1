@@ -125,6 +125,13 @@
         if ($env:VITALS_SETUP -eq "1") {
             & $dest setup
         }
+        else {
+            # Skills from an earlier setup are brought up to date. An old
+            # version, asked for by its number, cannot do that: then they
+            # stay as they are.
+            try { & $dest setup --refresh 2>$null } catch { }
+            $global:LASTEXITCODE = 0
+        }
         Write-Host ""
         Write-Host "Run  vitals demo  to try the controls, or  vitals  to see your jobs."
         if ($env:VITALS_SETUP -ne "1") {

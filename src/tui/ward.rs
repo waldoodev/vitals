@@ -4,9 +4,9 @@
 //! bedside view with everything known about it.
 
 use super::paint::{fill, put, put_text, right_of, wrap};
-use super::theme::{alarming, ward as W, ward_color, ward_word};
+use super::theme::{self, alarming, classic_color, ward as W, ward_color, ward_word};
 use super::trace::{self, Pulse};
-use super::{App, Cmd, Hit, Row};
+use super::{App, Cmd, Hit, Look, Row};
 use crate::classify::Kind;
 use crate::monitor::{Origin, Second, State};
 use crate::util;
@@ -36,7 +36,8 @@ pub(super) fn agent_name(agent: &str) -> String {
         "claude-code" => "Claude Code".into(),
         "codex" => "Codex".into(),
         "gemini" => "Gemini CLI".into(),
-        "cursor" => "Cursor".into(),
+        "cursor-agent" => "Cursor".into(),
+        "qwen-code" => "Qwen Code".into(),
         "aider" => "Aider".into(),
         "opencode" => "OpenCode".into(),
         other => {
@@ -225,6 +226,48 @@ fn readings(job: &JobView, now: i64, flash: bool) -> Vec<Reading> {
     vec![lines, cpu, third]
 }
 
+/// What a reading is called outside the Monitor look.
+fn plain_label(label: &str) -> &str {
+    match label {
+        "FLAT FOR" => "SILENT FOR",
+        "NO SIGNAL" => "GONE FOR",
+        "T/O 5 MIN" => "TIMEOUTS, 5 MIN",
+        other => other,
+    }
+}
+
+/// The page of one job in the colours of the other looks: it is drawn in
+/// the Monitor look's, and each of those has its match there.
+pub(super) fn repaint(buf: &mut Buffer, area: Rect) {
+    let plain = |color: Color| match color {
+        W::BG => theme::BG,
+        W::BAY => theme::PANEL,
+        W::GRID => theme::HOVER,
+        W::FRAME => theme::LINE,
+        W::TEXT | W::WHITE => theme::TEXT,
+        W::DIM | W::SOFT => theme::DIM,
+        W::FAINT => Color::Rgb(100, 109, 131),
+        W::GREEN => theme::GREEN,
+        W::GREEN_DIM => Color::Rgb(58, 128, 88),
+        W::CYAN => theme::CYAN,
+        W::YELLOW => theme::YELLOW,
+        W::ORANGE => theme::ORANGE,
+        W::RED => theme::RED,
+        W::RED_DARK => Color::Rgb(92, 36, 44),
+        W::PURPLE => theme::PURPLE,
+        other => other,
+    };
+    let area = area.intersection(buf.area);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.fg = plain(cell.fg);
+                cell.bg = plain(cell.bg);
+            }
+        }
+    }
+}
+
 fn kind_color(kind: Kind) -> Color {
     match kind {
         Kind::Timeout | Kind::RateLimit => W::ORANGE,
@@ -261,9 +304,9 @@ fn advice(job: &JobView) -> Option<String> {
             "No worker found for task {}. Check the latest checkpoint and look for detached work before retrying.",
             job.task_id().unwrap_or("?")
         ),
-        State::Timeouts => "The service it calls is slow or refusing. Its output says which calls fail; a time limit (l) stops it running on for ever.".into(),
+        State::Timeouts => "The service it calls is slow or refusing. Its output says which calls fail; a time limit (L) stops it running on for ever.".into(),
         State::Errors => "It keeps hitting errors: the output says which.".into(),
-        State::Over => "Stop it (s), or give it more time (l).".into(),
+        State::Over => "Stop it (S), or give it more time (L).".into(),
         State::Died => "It ended with an error: the last lines of its output say why.".into(),
         State::Asking => "Review the prompt in the original terminal. Confirm what it will do before answering.".into(),
         State::Left => "The subagent that started it is done, so nobody reads it. Stop it (s) if nothing needs it.".into(),
@@ -966,7 +1009,7 @@ impl App {
         if width < 6 {
             return;
         }
-        let color = ward_color(job.state);
+        let color = self.state_color(job.state);
         if job.state == State::Ghost {
             // No signal: a broken line and what it means.
             let mid = y + rows / 2;
@@ -983,7 +1026,11 @@ impl App {
                 Style::new().fg(Color::Rgb(90, 60, 130)).bg(bg),
             );
             let since = job.ghost_since.map(util::clock).unwrap_or_default();
-            let label = format!(" NO SIGNAL · nothing runs it since {since} ");
+            let label = if self.look == Look::Monitor {
+                format!(" NO SIGNAL · nothing runs it since {since} ")
+            } else {
+                format!(" nothing runs it since {since} ")
+            };
             let lx = x + width.saturating_sub(label.chars().count() as u16) / 2;
             put(
                 buf,
@@ -1099,14 +1146,30 @@ impl App {
         self.zones.push((rect, Hit::Cmd(cmd)));
         width
     }
+    /// A state's word on the page of one job: the Monitor look has its own.
+    fn state_word(&self, state: State) -> &'static str {
+        match self.look {
+            Look::Monitor => ward_word(state),
+            Look::Sessions | Look::Classic => state.tag(),
+        }
+    }
+
+    fn state_color(&self, state: State) -> Color {
+        match self.look {
+            Look::Monitor => ward_color(state),
+            Look::Sessions | Look::Classic => classic_color(state),
+        }
+    }
+
     /// Everything about one job.
-    fn ward_bedside(&mut self, frame: &mut Frame, area: Rect) {
+    pub(super) fn ward_bedside(&mut self, frame: &mut Frame, area: Rect) {
         let Some(job) = self.job().cloned() else {
             return;
         };
+        let monitor_look = self.look == Look::Monitor;
         let now = self.now_ms.div_euclid(1000);
         let flash = self.flash();
-        let color = ward_color(job.state);
+        let color = self.state_color(job.state);
         let session_title = job
             .session
             .as_ref()
@@ -1115,20 +1178,23 @@ impl App {
             .unwrap_or_else(|| "agent gone".into());
         let buf = frame.buffer_mut();
         // Header.
-        let word = ward_word(job.state);
+        let word = self.state_word(job.state);
         let (bfg, bbg) = if job.state == State::Stuck && !flash {
             (W::RED, W::RED_DARK)
         } else {
             (W::BG, color)
         };
-        let mut x = put(
-            buf,
-            area.x,
-            area.y,
-            area.right(),
-            "BEDSIDE ",
-            Style::new().fg(W::DIM).add_modifier(Modifier::BOLD),
-        );
+        let mut x = area.x;
+        if monitor_look {
+            x = put(
+                buf,
+                x,
+                area.y,
+                area.right(),
+                "BEDSIDE ",
+                Style::new().fg(W::DIM).add_modifier(Modifier::BOLD),
+            );
+        }
         x = put(
             buf,
             x,
@@ -1137,14 +1203,27 @@ impl App {
             &format!(" {word} "),
             Style::new().fg(bfg).bg(bbg).add_modifier(Modifier::BOLD),
         );
-        let info = format!("{session_title} · {} ", job.origin.label());
+        let mut info = format!("{session_title} · {} ", job.origin.label());
+        let mut name = job.title.clone();
+        if !monitor_look {
+            // The name it has in the list comes first, and matters more
+            // than how the job was started.
+            let short = super::sessions::label(&job);
+            if !name.contains(&short) {
+                name = format!("{short}  {name}");
+            }
+            let taken = x + 3 + name.chars().count() as u16;
+            if taken > right_of(area.right(), &info) {
+                info = format!("{session_title} ");
+            }
+        }
         let info_x = right_of(area.right(), &info);
         put_text(
             buf,
             x + 1,
             area.y,
             info_x.saturating_sub(2),
-            &job.title,
+            &name,
             Style::new().fg(W::WHITE).add_modifier(Modifier::BOLD),
         );
         put(
@@ -1191,7 +1270,12 @@ impl App {
             trace_rows,
             W::BAY,
         );
-        let list = readings(&job, now, flash);
+        let mut list = readings(&job, now, flash || !monitor_look);
+        if !monitor_look && alarming(job.state) {
+            // A small window has room for two numbers, and the last of these
+            // is the one that tells what is wrong.
+            list.rotate_right(1);
+        }
         let mut extra: Vec<Reading> = Vec::new();
         let five = job.recent(300);
         if !list.iter().any(|r| r.label.starts_with("T/O")) {
@@ -1225,7 +1309,11 @@ impl App {
                 rx,
                 ry,
                 rx + cell,
-                reading.label,
+                if monitor_look {
+                    reading.label
+                } else {
+                    plain_label(reading.label)
+                },
                 Style::new()
                     .fg(W::DIM)
                     .bg(W::BAY)
@@ -1518,8 +1606,7 @@ impl App {
             let left = format!("{indent}{branch}{} ", row.pid);
             let x = put(buf, area.x + 1, y, right, &left, Style::new().fg(W::FAINT));
             let cpu_x = right_of(right, &cpu);
-            let name = util::short_command(&row.cmd);
-            put(buf, x, y, cpu_x, &name, Style::new().fg(W::TEXT));
+            put_text(buf, x, y, cpu_x, &row.short(), Style::new().fg(W::TEXT));
             put(
                 buf,
                 cpu_x,
@@ -1531,7 +1618,7 @@ impl App {
             y += 1;
         }
         y += 1;
-        if y < bottom && !job.conns.is_empty() {
+        if y + 1 < bottom && !job.conns.is_empty() {
             head(buf, y, "NETWORK");
             y += 1;
             for conn in job.conns.iter().take(4) {
@@ -1549,12 +1636,12 @@ impl App {
                 } else {
                     (format!("{}  open", conn.remote), W::TEXT)
                 };
-                put(buf, area.x + 1, y, right, &text, Style::new().fg(c));
+                put_text(buf, area.x + 1, y, right, &text, Style::new().fg(c));
                 y += 1;
             }
             y += 1;
         }
-        if y < bottom && !job.files.is_empty() {
+        if y + 1 < bottom && !job.files.is_empty() {
             head(buf, y, "FILES IT WRITES");
             y += 1;
             for file in job.files.iter().take(4) {
@@ -1567,7 +1654,7 @@ impl App {
                     .unwrap_or_default();
                 let size = util::bytes(file.size);
                 let text = format!("{}  {size}  {when}", file.name);
-                put(buf, area.x + 1, y, right, &text, Style::new().fg(W::TEXT));
+                put_text(buf, area.x + 1, y, right, &text, Style::new().fg(W::TEXT));
                 y += 1;
             }
             y += 1;
@@ -1576,7 +1663,7 @@ impl App {
             head(buf, y, "TIME LIMIT");
             y += 1;
             let text = match &job.limit {
-                None => ("none (l gives it one)".to_string(), W::FAINT),
+                None => ("none (L gives it one)".to_string(), W::FAINT),
                 Some(l) => (
                     format!(
                         "{}{}",

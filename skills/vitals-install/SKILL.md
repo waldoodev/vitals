@@ -9,7 +9,7 @@ Check first: `vitals --version`. If it prints a version, it is installed; skip t
 
 ## Install or update
 
-The installers take the program for this computer from the project's releases, check it against the published checksum, and put it on the PATH. Running one again updates Vitals, also while it runs.
+The installers take the program for this computer from the project's releases, check it against the published checksum, and put it on the PATH. Running one again updates Vitals, also while it runs, and the Vitals skills that are already there. After an update with `cargo`, run `vitals setup --refresh` for the skills.
 
 - Windows, in PowerShell: `irm https://raw.githubusercontent.com/waldoodev/vitals/main/install.ps1 | iex`
 - macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/waldoodev/vitals/main/install.sh | sh`

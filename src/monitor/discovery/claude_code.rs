@@ -1,9 +1,9 @@
 //! Claude Code records task IDs and commands in multiple transcripts.
 //! Read each file once per scan, then match the resulting window to live jobs.
 
-use super::{Scan, matching::fit, title};
+use super::{Scan, matching::fit, only_vitals, title};
 use crate::claude::{self, Command, Task, TaskKind, Transcript};
-use crate::monitor::{Found, Origin, Session, Settings, is_vitals, same_path};
+use crate::monitor::{Found, GHOST_AFTER, Origin, Session, Settings, is_vitals, same_path};
 use crate::procs::{Proc, Procs};
 use crate::util;
 use std::collections::{HashMap, HashSet};
@@ -177,30 +177,49 @@ impl<'a> Window<'a> {
     }
 
     fn command_for(&self, shell: &Shell<'_>, matched: &HashSet<&str>) -> Option<&Command> {
+        if let Some(line) = shell.inner.as_ref().or(shell.line.as_ref()) {
+            let exact = self
+                .commands
+                .iter()
+                .rev()
+                .copied()
+                .find(|c| same_command(&c.command, line));
+            if exact.is_some() || shell.inner.is_some() {
+                return exact;
+            }
+        }
         // Commands already accounted for cannot also describe this shell.
         let eligible = self.commands.iter().copied().filter(|c| {
-            (!c.answered || c.background)
-                && c.task.as_deref().is_none_or(|id| {
-                    !matched.contains(id) && self.tasks.get(id).is_none_or(|t| t.ended.is_none())
-                })
+            c.task.as_deref().is_none_or(|id| {
+                !matched.contains(id) && self.tasks.get(id).is_none_or(|t| t.ended.is_none())
+            })
         });
+        let words = shell.words();
+        let together = if claude::waits_for_a_command(&shell.root.cmd) {
+            -20..=5
+        } else {
+            -2..=5
+        };
         let mut close = None;
         let mut nearby = 0;
         let mut best = None;
         let mut high = 0.0;
         for c in eligible {
-            let score = fit(&c.command, c.at, shell.root.start, &shell.inside);
+            let score = fit(&c.command, c.at, shell.root.start, &words);
             if score > 0.0 && score >= high {
                 high = score;
                 best = Some(c);
             }
-            if (-2..=5).contains(&(shell.root.start - c.at)) {
+            let waited_for = !c.answered || c.background;
+            if waited_for && together.contains(&(shell.root.start - c.at)) {
                 nearby += 1;
                 close = Some(c);
             }
         }
-        // PowerShell can hide the command. Use timing alone only when unique.
-        best.or_else(|| close.filter(|_| nearby == 1))
+        // PowerShell can hide the command. Use timing alone only when unique,
+        // and never for a shell that says itself what it runs: a hook starts
+        // at the same time as the command it belongs to.
+        best.or_else(|| close.filter(|_| nearby == 1 && shell.line.is_none()))
     }
 
     fn foreground(
@@ -209,18 +228,13 @@ impl<'a> Window<'a> {
         matched: &HashSet<&str>,
         scan: &Scan<'_>,
     ) -> Option<Found> {
-        if scan.now - shell.root.start < 3 {
+        if scan.now - shell.root.start < 3
+            || (!scan.settings.show_helpers
+                && (only_vitals(scan.procs, &shell.pids) || shell.is_spare(scan)))
+        {
             return None;
         }
-        let ran = if let Some(inner) = &shell.inner {
-            self.commands
-                .iter()
-                .rev()
-                .copied()
-                .find(|c| same_command(&c.command, inner))
-        } else {
-            self.command_for(&shell, matched)
-        };
+        let ran = self.command_for(&shell, matched);
         // A newly backgrounded command will soon have its own task ID.
         if ran.is_some_and(|c| c.background && scan.now - c.at < 60) {
             return None;
@@ -229,6 +243,7 @@ impl<'a> Window<'a> {
         let command = shell
             .inner
             .or_else(|| ran.map(|c| c.command.clone()))
+            .or(shell.line)
             .or_else(|| (!shell.inside.is_empty()).then_some(shell.inside))
             .unwrap_or_else(|| shell.root.cmd.clone());
         let mut job = scan.process(
@@ -249,15 +264,45 @@ impl<'a> Window<'a> {
 struct Shell<'a> {
     root: &'a Proc,
     pids: Vec<u32>,
+    /// The agent's command, word for word.
     inner: Option<String>,
+    /// What the shell itself says it runs, unless that is only a wrapper.
+    line: Option<String>,
     inside: String,
 }
 
-fn same_command(a: &str, b: &str) -> bool {
+fn line_of(root: &Proc) -> Option<String> {
+    let line = if util::is_shell(&root.name) {
+        util::inner_command(&root.cmd)
+    } else {
+        Some(root.cmd.clone())
+    };
+    line.filter(|l| !l.trim().is_empty() && !claude::is_wrapper(l))
+}
+
+pub(super) fn same_command(a: &str, b: &str) -> bool {
     a.split_whitespace().eq(b.split_whitespace())
 }
 
 impl Shell<'_> {
+    fn words(&self) -> String {
+        match &self.line {
+            Some(line) => format!("{line} ; {}", self.inside),
+            None => self.inside.clone(),
+        }
+    }
+
+    /// Started by Claude Code for its next command, which has not come yet:
+    /// nothing runs in it, and nothing did when it was last looked at.
+    fn is_spare(&self, scan: &Scan<'_>) -> bool {
+        let programs = self.pids.iter().filter_map(|pid| scan.procs.get(*pid));
+        claude::waits_for_a_command(&self.root.cmd)
+            && self.inside.is_empty()
+            && programs.map(|p| p.cpu).sum::<f32>() < 1.0
+            && !(scan.jobs.iter())
+                .any(|j| j.root == Some(self.root.pid) && j.started == self.root.start)
+    }
+
     fn is_monitor(&self, t: &Task) -> bool {
         t.ended.is_none()
             && match &self.inner {
@@ -285,7 +330,7 @@ impl Shell<'_> {
         match &self.inner {
             Some(inner) if same_command(inner, &task.command) => 10.0,
             Some(_) => 0.0,
-            None => fit(&task.command, task.started, self.root.start, &self.inside),
+            None => fit(&task.command, task.started, self.root.start, &self.words()),
         }
     }
 }
@@ -304,27 +349,26 @@ impl Scan<'_> {
                 .map(|p| p.cmd.as_str())
                 .collect::<Vec<_>>()
                 .join(" ; ");
-            let shell = Shell {
+            shells.push(Shell {
                 root,
                 pids,
                 inner: claude::command_in_shell(&root.cmd),
+                line: line_of(root),
                 inside,
-            };
-            if shell.pids.contains(&self.procs.me()) {
-                // A task running Vitals itself must not reappear as a ghost.
-                matched.extend(
-                    window
-                        .tasks
-                        .values()
-                        .filter(|t| shell.is_monitor(t))
-                        .map(|t| t.id.as_str()),
-                );
-            } else {
-                shells.push(shell);
-            }
+            });
         }
 
         let pairs = self.pair_tasks(window, &shells, &mut matched);
+        // The task this vitals runs in is not listed, and is no ghost. If
+        // its shell does not show what it runs, go by the time it started.
+        let me = self.procs.me();
+        if let Some(own) = shells.iter().find(|s| s.pids.contains(&me))
+            && !pairs.contains_key(&own.root.pid)
+        {
+            let tasks = window.tasks.values().filter(|t| own.is_monitor(t));
+            matched.extend(tasks.map(|t| t.id.as_str()));
+        }
+        shells.retain(|s| !s.pids.contains(&me));
         for shell in shells {
             if let Some(task) = pairs.get(&shell.root.pid) {
                 let mut job = window.task(task);
@@ -337,8 +381,12 @@ impl Scan<'_> {
                     job.title = title(&task.title, &job.command);
                 }
                 self.found.push(job);
-            } else if let Some(job) = window.foreground(shell, &matched, self) {
-                self.found.push(job);
+                continue;
+            }
+            let pids = shell.pids.clone();
+            match window.foreground(shell, &matched, self) {
+                Some(job) => self.found.push(job),
+                None => self.unlisted.extend(pids),
             }
         }
         for task in window.tasks.values() {
@@ -407,7 +455,11 @@ impl Scan<'_> {
         if !job.pids.is_empty() {
             job.root = job.pids.first().copied();
             job.main_pid = self.main_of(&job.pids);
-        } else if !window.caught_up || self.now - task.started < 30 {
+        } else if self.first_look
+            || !window.caught_up
+            || self.now - task.started < 30
+            || self.has_just_gone(&job.key)
+        {
             self.unsure.insert(job.key);
             return;
         } else {
@@ -422,6 +474,15 @@ impl Scan<'_> {
             job.orphan = job.agent_done.is_some();
         }
         self.found.push(job);
+    }
+
+    /// Whether the programs of a job ended only a moment ago.
+    fn has_just_gone(&self, key: &str) -> bool {
+        let job = self.jobs.iter().find(|j| j.key == key);
+        job.into_iter()
+            .flat_map(|j| &j.pids)
+            .filter_map(|&pid| self.procs.get(pid)?.ended_at)
+            .any(|at| self.now - at < GHOST_AFTER)
     }
 
     fn output_holders(&mut self, window: &Window<'_>, output: &Path) -> Vec<u32> {

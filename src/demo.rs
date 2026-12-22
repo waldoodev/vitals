@@ -1,10 +1,10 @@
-//! A made-up ward for `vitals demo` and for screenshots: three agents and
-//! the kinds of jobs they leave behind, from healthy to stuck for 13 hours.
-//! Everything here is invented. It is worked out from the time alone, so
-//! the same moment always looks the same, and asking every second makes it
-//! move like the real thing.
+//! The jobs of `vitals demo` and of the pictures in the README: three agents
+//! and the kinds of jobs they leave behind, from healthy to stuck for 13
+//! hours. None of them is real. They are worked out from the time alone, so
+//! the same moment always looks the same, and asking every second makes them
+//! move like real ones.
 
-use crate::classify::{Kind, classify};
+use crate::classify::{Kind, Trouble, classify};
 use crate::claude::TaskKind;
 use crate::limits::Rule;
 use crate::monitor::{Counts, Minute, Origin, OutLine, Second, Session, State};
@@ -17,7 +17,7 @@ use std::path::PathBuf;
 enum Act {
     /// A dev server: a line now and then.
     Server,
-    /// A watcher: a burst of lines, then rest.
+    /// A watcher: a look every ten minutes, and rest in between.
     Rounds,
     /// Hung on a network call 13 hours ago.
     Hung,
@@ -70,6 +70,42 @@ fn chance(a: i64, b: i64) -> f32 {
 
 const HUNG_FOR: i64 = 13 * 3600 + 2 * 60 + 11;
 const GHOST_FOR: i64 = 21 * 3600 + 3 * 60 + 40;
+/// The watcher looks every ten minutes, prints a line in each of the first
+/// three seconds and rests until the next look.
+const REST: i64 = 600;
+const LAST_LINE: i64 = 2;
+
+/// When the watcher last printed something.
+fn last_look(now: i64) -> i64 {
+    now - (now.rem_euclid(REST) - LAST_LINE).max(0)
+}
+
+/// What the import printed until the call it never came back from.
+fn before_it_hung(last: i64) -> Vec<OutLine> {
+    let line = |at: i64, text: String| OutLine {
+        at,
+        kind: Kind::Plain,
+        trouble: Trouble::NONE,
+        text,
+        source: 0,
+    };
+    let mut lines = Vec::new();
+    for back in (0..20).rev() {
+        let file = 568 - back;
+        let at = last - 2 - back * 7;
+        let orders = 200 + hash(2, file) % 700;
+        lines.push(line(
+            at - 1,
+            format!("orders-{file:04}.csv: {orders} orders saved"),
+        ));
+        lines.push(line(at, format!("imported {file}/2310 files")));
+    }
+    lines.push(line(
+        last,
+        "POST https://api.example.com/v1/orders (orders-0569.csv)".into(),
+    ));
+    lines
+}
 
 /// One second of a job's life.
 fn second(act: Act, id: i64, t: i64, start: i64) -> Second {
@@ -87,12 +123,9 @@ fn second(act: Act, id: i64, t: i64, start: i64) -> Second {
             s.cpu = 2.0 + r * 5.0;
         }
         Act::Rounds => {
-            let phase = t.rem_euclid(47);
-            if phase < 6 {
-                s.lines = 2 + (hash(id, t) % 6) as u32;
+            if t.rem_euclid(REST) <= LAST_LINE {
+                s.lines = 1;
                 s.cpu = 25.0 + r * 20.0;
-            } else {
-                s.cpu = 0.0;
             }
         }
         Act::Hung => {}
@@ -139,27 +172,21 @@ fn text_of(act: Act, id: i64, t: i64, n: u32) -> String {
             2 => format!("GET /products?page={} 200 in {}ms", 1 + h % 9, 30 + h % 200),
             _ => format!("compiled in {}ms", 120 + h % 300),
         },
-        Act::Rounds => match h % 3 {
-            0 => format!("round {} ended: {} new rows, next look in 10m", t / 47 % 100, 100 + h % 900),
-            1 => format!("queue q3: {} items left", 2000 - (t / 47 % 100) * 7),
-            _ => "watcher: woke the session".into(),
-        },
-        Act::Hung => match (h + u64::from(n)) % 4 {
-            0 => format!("worker 2: POST https://api.example.com/v1/trades?wallet=0x{:04x}... (page {})", h % 0xffff, 1 + h % 40),
-            1 => format!("worker 1: fetched {}/2310 wallets", (t.rem_euclid(2310)) as u64),
-            2 => format!("worker 2: wallet 0x{:04x}: {} trades saved", h % 0xffff, h % 300),
-            _ => format!("worker 1: page {} of wallet 0x{:04x} ok in {:.1}s", 1 + h % 30, (h >> 8) % 0xffff, 0.3 + (h % 20) as f32 / 10.0),
+        Act::Rounds => match t.rem_euclid(REST) {
+            0 => format!("looked at the inbox: {} new files", h % 9),
+            1 => format!("{} files wait for the import", 20 + h % 60),
+            _ => "next look in 10m".into(),
         },
         Act::Timeouts => {
+            // Three products a second, one a line.
+            let line = if n >= 98 { 0 } else { i64::from(n.min(2)) };
+            let product = 18_000 + (t * 3 + line) % 9000;
             if n == 99 {
-                format!(
-                    "wallet 0x{:04x}...: requests.exceptions.ReadTimeout: HTTPSConnectionPool(host='data-api.example.com', port=443): Read timed out. (read timeout=30)",
-                    h % 0xffff
-                )
+                format!("product {product}: ReadTimeout after 30s: https://api.example.com/v1/prices")
             } else if n == 98 {
-                format!("wallet 0x{:04x}...: retrying in 4s (attempt {}/5)", h % 0xffff, 2 + h % 3)
+                format!("product {product}: retrying in 4s (attempt {}/5)", 2 + h % 3)
             } else {
-                format!("wallet {}/40000: {} trades saved", 18_000 + (t % 9000), h % 400)
+                format!("product {product}/40000: {} prices saved", 1 + h % 40)
             }
         }
         Act::Subagent => match h % 5 {
@@ -170,9 +197,17 @@ fn text_of(act: Act, id: i64, t: i64, n: u32) -> String {
             _ => "Read: src/checkout/totals.ts".into(),
         },
         Act::Compiler => format!("Compiling crate-{} v0.{}.0", h % 300, h % 9),
-        Act::Analysis => format!("Processed {} of 10000 records", 20 * t.rem_euclid(500)),
-        Act::Overtime => format!("image {}/1200 rendered (1024x1024, {} KB)", 400 + t % 800, 200 + h % 300),
-        Act::Ghost => "watching for file changes...".into(),
+        Act::Analysis => format!("Processed {} of 10000 records", 20 * t.rem_euclid(500) + 5 * i64::from(n)),
+        Act::Overtime => {
+            let image = 400 + t % 800;
+            match n {
+                0 => format!("image {image}/1200 rendered (1024x1024)"),
+                1 => format!("saved product-{image:04}.webp, {} KB", 200 + h % 300),
+                _ => format!("saved product-{image:04}-small.webp, {} KB", 20 + h % 30),
+            }
+        }
+        // What the hung import printed is told by `before_it_hung`.
+        Act::Ghost | Act::Hung => "watching for file changes...".into(),
         Act::Crashed => match n % 4 {
             0 => "FAILED tests/test_orders.py::test_refund_partial - AssertionError: 49.99 != 50.0".into(),
             1 => "E       assert 49.99 == 50.0".into(),
@@ -180,7 +215,7 @@ fn text_of(act: Act, id: i64, t: i64, n: u32) -> String {
             _ => "=========== 1 failed, 212 passed in 161.4s ===========".into(),
         },
         Act::Finished => match n % 3 {
-            0 => "wrote results/trades_q2.csv (41,207 rows)".into(),
+            0 => "wrote prices.csv (41,207 rows)".into(),
             1 => "merging 12 parts...".into(),
             _ => "done in 4m 12s".into(),
         },
@@ -199,13 +234,18 @@ fn specs() -> Vec<Spec> {
             session: "claude:6120",
             agent: "claude-code",
             origin: shell("b3fq81x2c"),
-            title: "Watch queue q3 and wake the session when a round ends",
-            command: "cd /d/research && .venv/Scripts/python.exe -u scripts/qwatch.py q3 600",
+            title: "Look for new order files every 10 minutes",
+            command: "python -u scripts/watch_inbox.py --every 10m",
             age: 52 * 60 + 36,
             ended_ago: None,
             tree: &[
-                (15880, 0, "bash.exe", "bash -c qwatch.py q3 600"),
-                (21344, 1, "python.exe", "python -u scripts/qwatch.py q3 600"),
+                (15880, 0, "bash.exe", "bash -c watch_inbox.py --every 10m"),
+                (
+                    21344,
+                    1,
+                    "python.exe",
+                    "python -u scripts/watch_inbox.py --every 10m",
+                ),
             ],
             file: "b3fq81x2c.output",
         },
@@ -215,27 +255,26 @@ fn specs() -> Vec<Spec> {
             session: "claude:6120",
             agent: "claude-code",
             origin: Origin::Detached,
-            title: "Start the round runner for queue q3",
-            command: "python scripts/jobs.py start q3 -- bash scripts/rounds.sh q3.txt",
+            title: "Import last year's orders",
+            command: "bash scripts/import_all.sh 2025",
             age: HUNG_FOR + 3 * 3600,
             ended_ago: None,
             tree: &[
-                (36952, 0, "bash.exe", "bash scripts/rounds.sh q3.txt"),
-                (12992, 1, "bash.exe", "bash scripts/round.sh q3 14"),
+                (36952, 0, "bash.exe", "bash scripts/import_all.sh 2025"),
                 (
                     18472,
-                    2,
+                    1,
                     "python.exe",
-                    "python scripts/resume.py --workers 2",
+                    "python scripts/import_orders.py --workers 2",
                 ),
                 (
                     32692,
-                    3,
+                    2,
                     "python.exe",
-                    "python scripts/resume.py --worker 2",
+                    "python scripts/import_orders.py --worker 2",
                 ),
             ],
-            file: "rounds_q3.log",
+            file: "import_orders.log",
         },
         Spec {
             act: Act::Timeouts,
@@ -243,17 +282,17 @@ fn specs() -> Vec<Spec> {
             session: "claude:6120",
             agent: "claude-code",
             origin: shell("bk2w9d0aa"),
-            title: "Fetch trades for 40k wallets",
-            command: "python -u scripts/fetch_trades.py --wallets wallets.txt --workers 8",
+            title: "Fetch prices for 40k products",
+            command: "python -u scripts/fetch_prices.py --products products.txt --workers 8",
             age: 72 * 60 + 5,
             ended_ago: None,
             tree: &[
-                (27104, 0, "bash.exe", "bash -c fetch_trades.py"),
+                (27104, 0, "bash.exe", "bash -c fetch_prices.py"),
                 (
                     27311,
                     1,
                     "python.exe",
-                    "python -u scripts/fetch_trades.py --workers 8",
+                    "python -u scripts/fetch_prices.py --workers 8",
                 ),
             ],
             file: "bk2w9d0aa.output",
@@ -264,8 +303,8 @@ fn specs() -> Vec<Spec> {
             session: "claude:6120",
             agent: "claude-code",
             origin: shell("b0aa13mzq"),
-            title: "Export the q2 results to CSV",
-            command: "python scripts/export.py q2 --out results/trades_q2.csv",
+            title: "Export the prices to CSV",
+            command: "python scripts/export_prices.py --out prices.csv",
             age: 16 * 60 + 12,
             ended_ago: Some(12 * 60),
             tree: &[],
@@ -392,8 +431,8 @@ pub fn snapshot(now: i64) -> Snapshot {
             key: "claude:6120".into(),
             agent: "claude-code".into(),
             pid: Some(6120),
-            title: "market-research".into(),
-            cwd: Some(PathBuf::from(r"D:\research")),
+            title: "order-import".into(),
+            cwd: Some(PathBuf::from(r"D:\code\order-import")),
             busy: Some(true),
             started: Some(now - 5 * 3600),
             last_activity: Some(now - 41),
@@ -502,9 +541,9 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
     let mut lines = Vec::new();
     let last_print = quiet_from.unwrap_or(last_alive);
     let mut t = last_print;
-    while lines.len() < 60 && t > last_print - 3 * 3600 && t > started {
+    while spec.act != Act::Hung && lines.len() < 60 && t > last_print - 3 * 3600 && t > started {
         let s = match spec.act {
-            Act::Hung | Act::Ghost => Second {
+            Act::Ghost => Second {
                 at: t,
                 lines: u32::from(chance(id, t) < 0.4),
                 ..Second::default()
@@ -517,31 +556,20 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
             _ => second(spec.act, id, t, started),
         };
         for n in (0..s.lines.min(3)).rev() {
-            let n = if s.timeouts > 0 && n == 0 { 99 } else { n };
-            lines.push(out(spec.act, id, t, n));
-            if n == 99 {
+            // The newest line goes in first: the retry, then the timeout
+            // it follows.
+            if s.timeouts > 0 && n == 0 {
                 lines.push(out(spec.act, id, t, 98));
+                lines.push(out(spec.act, id, t, 99));
+            } else {
+                lines.push(out(spec.act, id, t, n));
             }
         }
         t -= 1;
     }
     lines.reverse();
     if spec.act == Act::Hung {
-        // The last count stays fixed as the demo clock moves forward.
-        lines.push(OutLine {
-            at: now - HUNG_FOR,
-            kind: Kind::Plain,
-            text: "worker 1: fetched 568/2310 wallets".into(),
-            source: 0,
-        });
-        // The call it never came back from.
-        lines.push(OutLine {
-            at: now - HUNG_FOR,
-            kind: Kind::Plain,
-            text: "worker 2: POST https://api.example.com/v1/trades?wallet=0x7f3a... (page 41)"
-                .into(),
-            source: 0,
-        });
+        lines = before_it_hung(last_print);
     }
     if spec.act == Act::Crashed {
         lines = [2u32, 0, 1, 3]
@@ -565,13 +593,14 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         .rev()
         .find(|s| s.lines > 0)
         .map(|s| s.at)
-        .or(quiet_from);
+        .or(quiet_from)
+        .or((spec.act == Act::Rounds).then(|| last_look(now)));
     let last_life = seconds
         .iter()
         .rev()
         .find(|s| s.lines > 0 || s.cpu >= 1.0 || s.io >= 16 * 1024)
         .map(|s| s.at)
-        .or(quiet_from)
+        .or(last_output)
         .or(Some(started));
     let recent = |secs: i64| Minute::window(seconds.iter(), now, secs, 0);
     let silence = now - last_life.unwrap_or(now);
@@ -579,12 +608,12 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         Act::Hung => (
             State::Stuck,
             format!(
-                "no output, no processor, no disk for {}. It holds a network connection (104.18.12.5:443) that sends nothing: most likely a call with no timeout.",
+                "no output, no processor, no disk for {}. Open connection to 203.0.113.7:443. Check for a call with no timeout.",
                 util::dur(HUNG_FOR)
             ),
             None,
             vec![Conn {
-                remote: "104.18.12.5:443".into(),
+                remote: "203.0.113.7:443".into(),
                 local: false,
             }],
             false,
@@ -595,7 +624,7 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         Act::Ghost => (
             State::Ghost,
             format!(
-                "Its subagent finished, but Claude still counts this shell as running. Nothing runs it: no sign of it for {} (since {}).",
+                "Its subagent finished, but Claude still counts this shell as running. No matching worker found for {} (since {}).",
                 util::dur(GHOST_FOR),
                 util::clock(now - GHOST_FOR)
             ),
@@ -618,11 +647,11 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
                 None,
                 vec![
                     Conn {
-                        remote: "172.67.141.8:443".into(),
+                        remote: "198.51.100.8:443".into(),
                         local: false,
                     },
                     Conn {
-                        remote: "172.67.141.8:443".into(),
+                        remote: "198.51.100.8:443".into(),
                         local: false,
                     },
                 ],
@@ -690,8 +719,9 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         Act::Rounds if silence > 30 => (
             State::Quiet,
             format!(
-                "quiet for {}. Called stuck after 30m 00s.",
-                util::dur(silence)
+                "Expected pause up to {}. Inactivity warning in {} if still quiet.",
+                util::short_dur(REST),
+                util::dur(REST + crate::cadence::grace(REST) - silence)
             ),
             None,
             Vec::new(),
@@ -752,10 +782,9 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         }]
     };
     let mut progress = None;
+    let mut counters = crate::progress::Counters::default();
     for line in &lines {
-        if line.kind == Kind::Plain {
-            crate::progress::Progress::observe(&mut progress, &line.text, line.at, 0);
-        }
+        counters.read(&mut progress, &line.text, line.at, 0);
     }
     JobView {
         progress,
@@ -784,14 +813,14 @@ fn job(spec: &Spec, id: i64, now: i64) -> JobView {
         totals,
         last_output,
         last_life,
-        longest_gap: if spec.act == Act::Rounds { 600 } else { 0 },
-        interval: if spec.act == Act::Rounds {
-            Some(600)
-        } else {
-            None
-        },
+        longest_gap: if spec.act == Act::Rounds { REST } else { 0 },
+        interval: (spec.act == Act::Rounds).then_some(REST),
         next_check: None,
-        stuck_after: if spec.act == Act::Rounds { 1800 } else { 600 },
+        stuck_after: if spec.act == Act::Rounds {
+            REST + crate::cadence::grace(REST)
+        } else {
+            600
+        },
         state,
         why,
         cpu,
@@ -832,6 +861,7 @@ fn out(act: Act, id: i64, t: i64, n: u32) -> OutLine {
     OutLine {
         at: t,
         kind,
+        trouble: Trouble::of(kind),
         text,
         source: 0,
     }

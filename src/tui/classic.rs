@@ -16,7 +16,7 @@ use super::theme::{
 use super::trace::{self, EIGHTHS, Tick};
 use super::ward::{agent_name, sentence};
 use super::{App, Cmd, Filter, Hit, Row};
-use crate::classify::Kind;
+use crate::classify::{Kind, Trouble};
 use crate::monitor::{Origin, Second, State};
 use crate::util;
 use crate::view::JobView;
@@ -102,8 +102,10 @@ pub(super) fn reading(job: &JobView, now: i64) -> (String, Color) {
             BLUE,
         ),
         State::Quiet => match &job.looping {
-            Some(l) => (format!("loops on {}", util::fit(&l.command, 24)), YELLOW),
-            None => (format!("quiet for {}", util::dur(silent)), YELLOW),
+            Some(l) if !l.command.is_empty() => {
+                (format!("loops on {}", util::fit(&l.command, 24)), YELLOW)
+            }
+            _ => (format!("quiet for {}", util::dur(silent)), YELLOW),
         },
         State::New => ("just started".into(), DIM),
         State::Asking => (
@@ -121,11 +123,12 @@ pub(super) fn reading(job: &JobView, now: i64) -> (String, Color) {
             PURPLE,
         ),
         State::Flawed => {
-            let (timeouts, errors) = job.lines.iter().fold((0, 0), |(t, e), l| match l.kind {
-                Kind::Timeout => (t + 1, e),
-                Kind::Error | Kind::RateLimit => (t, e + 1),
-                _ => (t, e),
-            });
+            let mut trouble = Trouble::NONE;
+            for line in &job.lines {
+                trouble += line.trouble;
+            }
+            let timeouts = trouble.timeouts;
+            let errors = trouble.errors.saturating_add(trouble.ratelimits);
             let text = match (timeouts, errors) {
                 (0, 0) => "says done: check it".to_string(),
                 (n, 0) => format!("says done, {n} timeout{}", if n == 1 { "" } else { "s" }),
@@ -155,7 +158,7 @@ fn origin_short(job: &JobView) -> String {
     }
 }
 
-/// A panel in Undone's style: `+[ 2 JOB ]- in: market-research ---+`.
+/// A panel in Undone's style: `+[ 2 JOB ]- in: order-import ---+`.
 fn frame_block(
     chip: Option<(&str, Color)>,
     title: &str,
@@ -1344,7 +1347,7 @@ impl App {
                 x + 2,
                 y,
                 cpu_x.saturating_sub(2),
-                &util::short_command(&row.cmd),
+                &row.short(),
                 on(TEXT),
                 "...",
             );

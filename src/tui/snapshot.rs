@@ -260,7 +260,7 @@ mod tests {
             text.contains("1 session ") && text.contains("shop-redesign"),
             "{text}"
         );
-        for hidden in ["market-research", "api-server", "GHOST", "pytest"] {
+        for hidden in ["order-import", "api-server", "GHOST", "pytest"] {
             assert!(!text.contains(hidden), "{text}");
         }
         let history = snapshot_text(Look::Sessions, Pen::Line, s, 112, 23, "H", AT * 1000, true);
@@ -479,7 +479,7 @@ mod tests {
             true,
         );
         assert!(
-            text.contains("Claude Code") && text.contains("market-research"),
+            text.contains("Claude Code") && text.contains("order-import"),
             "{text}"
         );
         assert!(
@@ -556,9 +556,123 @@ mod tests {
     }
 
     #[test]
+    fn the_job_page_has_the_words_and_colours_of_the_list() {
+        use super::super::theme::ward;
+        // The stuck job, and the missing one from the Attention tab.
+        for (keys, words) in [
+            ("\n", ["import_orders.py", "SILENT FOR", " STUCK "]),
+            ("n\n", ["nothing runs it since", "GONE FOR", " GHOST "]),
+        ] {
+            let page = play(
+                Look::Sessions,
+                Pen::Line,
+                demo(),
+                110,
+                40,
+                keys,
+                AT * 1000,
+                true,
+            );
+            for cell in &page.content {
+                for alien in [ward::BG, ward::BAY, ward::TEXT, ward::DIM, ward::RED] {
+                    assert!(cell.bg != alien && cell.fg != alien, "{keys:?}: {cell:?}");
+                }
+            }
+            let text = snapshot_text(
+                Look::Sessions,
+                Pen::Line,
+                demo(),
+                110,
+                40,
+                keys,
+                AT * 1000,
+                true,
+            );
+            for word in words {
+                assert!(text.contains(word), "{word} missing:\n{text}");
+            }
+            for word in ["Running 8", "Back (Esc)", "PROGRAMS"] {
+                assert!(text.contains(word), "{word} missing:\n{text}");
+            }
+            for word in ["FLATLINE", "NO SIGNAL", "BEDSIDE"] {
+                assert!(
+                    !text.contains(word),
+                    "{word} is the Monitor look's:\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_too_small_for_the_job_page_says_how_to_go_back() {
+        let text = snapshot_text(
+            Look::Sessions,
+            Pen::Line,
+            demo(),
+            60,
+            24,
+            "\n",
+            AT * 1000,
+            true,
+        );
+        assert!(text.contains("70 × 18") && text.contains("Esc"), "{text}");
+    }
+
+    #[test]
+    fn a_narrow_window_shows_the_progress_and_the_whole_reason() {
+        let text = snapshot_text(
+            Look::Sessions,
+            Pen::Line,
+            demo(),
+            48,
+            27,
+            "",
+            AT * 1000,
+            true,
+        );
+        let panel: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("▎ "))
+            .map(str::trim_end)
+            .collect();
+        assert_eq!(panel[0], "import_orders.py");
+        assert!(panel[1].contains("unchanged 13h"), "{text}");
+        assert!(panel[2..].join(" ").ends_with("may be hanging."), "{text}");
+    }
+
+    #[test]
+    fn every_counter_shows_its_numbers_or_none_does() {
+        for width in 62..=150 {
+            let text = snapshot_text(
+                Look::Sessions,
+                Pen::Line,
+                demo(),
+                width,
+                26,
+                "",
+                AT * 1000,
+                true,
+            );
+            let rows: Vec<&str> = text.lines().filter(|l| l.contains('━')).collect();
+            assert!(!rows.is_empty(), "{width} wide:\n{text}");
+            let with = rows.iter().filter(|l| l.contains('/')).count();
+            assert!(with == 0 || with == rows.len(), "{width} wide:\n{text}");
+        }
+    }
+
+    #[test]
+    fn every_agent_has_a_readable_name() {
+        for spec in crate::agents::SPECS {
+            let name = super::super::ward::agent_name(spec.name);
+            assert!(!name.contains('-'), "{name}");
+            assert!(name.starts_with(char::is_uppercase), "{name}");
+        }
+    }
+
+    #[test]
     fn sessions_fit_narrow_windows() {
         for (w, h) in [(1, 1), (37, 6), (40, 12), (62, 19), (80, 24), (140, 38)] {
-            for keys in ["", "p", "p2", "J", " "] {
+            for keys in ["", "p", "p2", "J", " ", "\n", "J\n"] {
                 let _ = snapshot_text(
                     Look::Sessions,
                     Pen::Line,
@@ -685,7 +799,7 @@ mod tests {
         );
         assert!(text.contains("BEDSIDE"), "{text}");
         assert!(text.contains("PROGRAMS"), "{text}");
-        assert!(text.contains("104.18.12.5:443"), "{text}");
+        assert!(text.contains("203.0.113.7:443"), "{text}");
     }
 
     #[test]
@@ -718,7 +832,7 @@ mod tests {
     fn frames_of_the_demo_move() {
         let pages = demo_frames_html(Look::Classic, Pen::Line, 120, 44, "J", AT * 1000, 8, 150);
         assert_eq!(pages.len(), 8);
-        assert!(pages[0].contains("Fetch trades for 40k wallets"));
+        assert!(pages[0].contains("Fetch prices for 40k products"));
         assert_ne!(pages[0], pages[7], "a second later the window has moved on");
     }
 

@@ -8,18 +8,21 @@
 mod discovery;
 mod measure;
 mod merge;
+mod pauses;
+mod signs;
 mod verdict;
-pub use discovery::squash;
+use discovery::squash;
 pub use verdict::stuck_after;
 use verdict::{loops_wait_for_work, verdict};
 
-use crate::classify::Kind;
+use crate::classify::{Kind, Trouble};
 use crate::claude::{self, TaskKind, Transcript};
 use crate::follow::Follow;
 use crate::limits::{Limits, Rule};
 use crate::procs::Procs;
 use crate::sys::{self, Conn, Exits};
 use crate::util;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -39,6 +42,16 @@ const LOOP_WINDOW: i64 = 120;
 const ASK_AFTER: i64 = 10;
 /// A shell still running this long after its subagent finished is left.
 const LEFT_AFTER: i64 = 60;
+/// A program that lost its launcher is a job of its own after this long. Git
+/// Bash's list, read every few seconds, may still show what started it.
+const ALONE_AFTER: i64 = 10;
+/// An agent has this long to write down that a task ended or was stopped.
+/// After that a task without programs is a ghost.
+const GHOST_AFTER: i64 = 10;
+/// More seconds than this between two looks, and nobody was watching.
+const HOLE: i64 = 60;
+/// How often a running vitals notes what it measured, in seconds.
+const NOTE_EVERY: i64 = 60;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -170,10 +183,37 @@ impl State {
 /// `while ...; do sleep 5; done`, and prints nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Loop {
-    /// The command it runs most.
+    /// The command it runs most. Empty if only another vitals saw it.
     pub command: String,
-    /// How many times in the last two minutes.
+    /// How many times in the last two minutes, or so far for a long one.
     pub times: usize,
+    /// It pauses too long (`sleep 300`) to go round often enough to count.
+    pub long: bool,
+}
+
+impl Loop {
+    /// What it runs, for a sentence.
+    fn what(&self) -> String {
+        match self.command.as_str() {
+            "" => "the same command".into(),
+            command => format!("`{command}`"),
+        }
+    }
+}
+
+/// Whether something of a job still runs after its command ended.
+pub enum GoesOn<'a> {
+    No,
+    /// Too early to tell: a program is only listed once it ran for a while.
+    Maybe,
+    As(&'a Job),
+}
+
+/// The long pauses (`sleep 300`) a job made on purpose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pauses {
+    pub count: usize,
+    pub longest: i64,
 }
 
 /// Where a job came from.
@@ -226,6 +266,8 @@ pub struct Session {
 pub struct OutLine {
     pub at: i64,
     pub kind: Kind,
+    /// What it reports that was not known before.
+    pub trouble: Trouble,
     pub text: String,
     /// Which of the job's files it came from.
     pub source: u8,
@@ -260,9 +302,9 @@ impl Minute {
     fn record(&mut self, second: &Second) {
         self.lines += second.lines;
         self.bytes += second.bytes;
-        self.timeouts += second.timeouts;
-        self.errors += second.errors;
-        self.retries += second.retries;
+        self.timeouts = self.timeouts.saturating_add(second.timeouts);
+        self.errors = self.errors.saturating_add(second.errors);
+        self.retries = self.retries.saturating_add(second.retries);
     }
 
     /// The half-open range of sample ages [to, from). Used by the dashboard
@@ -320,11 +362,25 @@ pub struct Job {
     pub minutes: VecDeque<Minute>,
     pub totals: Counts,
     pub progress: Option<crate::progress::Progress>,
+    counters: crate::progress::Counters,
     // Keep evidence even after the corresponding lines scroll out of memory.
-    earlier_errors: [usize; 3],
+    earlier_trouble: Trouble,
     final_read: bool,
     pub last_output: Option<i64>,
+    /// The last sign of life seen, or when its files were last written.
     pub last_life: Option<i64>,
+    /// From when on its silence was watched. A longer silence is only known
+    /// from its files.
+    pub watched: i64,
+    /// What the last sign of life was.
+    sign: Option<signs::Sign>,
+    /// It has worked since that earlier look, and nobody saw when.
+    worked_since: Option<i64>,
+    meter: signs::Meter,
+    /// What an earlier vitals noted, until the first look has compared it.
+    recalled: Option<signs::Note>,
+    /// When its wait loop was last seen, and how often it went round.
+    loop_seen: Option<(i64, usize)>,
     /// The longest quiet stretch it came back from.
     pub longest_gap: i64,
     pub interval: Option<i64>,
@@ -346,7 +402,6 @@ pub struct Job {
     pub stopped_by_limit: bool,
     /// You stopped it, in the window or with `vitals stop`.
     pub stopped_by_you: bool,
-    seen_life: bool,
     /// Ports it listens on: it is a server.
     pub listens: Vec<u16>,
     /// When the subagent that started it finished.
@@ -359,11 +414,16 @@ pub struct Job {
     pub looping: Option<Loop>,
     /// When a `sleep` it runs on purpose is over, if one runs now.
     pub sleeping: Option<(i64, String)>,
+    /// How many of those it has made: one is a pause, many are a loop.
+    pauses: Pauses,
+    /// When a `sleep` was last seen in it, however short.
+    rested_at: Option<i64>,
     /// Programs of the job already seen, and when new ones started.
     known_pids: HashSet<u32>,
     spawns: VecDeque<(i64, String)>,
-    /// How many `sleep`s it has started: one is a pause, many are a loop.
-    sleeps_seen: u32,
+    /// Every command it has run, hashed, and when it ran one that was new.
+    commands: HashSet<u64>,
+    new_commands: VecDeque<i64>,
 }
 
 /// Something that just went wrong, once per change.
@@ -412,6 +472,9 @@ pub struct Monitor {
     conns: HashMap<u32, Vec<Conn>>,
     /// Tasks too new to judge this look: their jobs stand as they are.
     unsure: HashSet<String>,
+    /// Programs in an agent's shells that are no job yet. The files they
+    /// write may show which task they belong to.
+    unlisted: Vec<u32>,
     /// Program -> ports it listens on.
     listening: HashMap<u32, Vec<u16>>,
     /// Program -> files it has open for writing, from the last look.
@@ -420,6 +483,10 @@ pub struct Monitor {
     limits: Limits,
     intervals: crate::cadence::Intervals,
     limits_stamp: Option<std::time::SystemTime>,
+    /// What earlier looks measured, and when this one last added to it.
+    notes: signs::Notes,
+    noted: i64,
+    last_look: i64,
     pub ticks: u64,
     pub started: i64,
     pub alerts: Vec<Alert>,
@@ -432,6 +499,7 @@ impl Monitor {
     pub fn new(settings: Settings) -> Monitor {
         let limits = Limits::load(&settings.data_dir);
         let intervals = crate::cadence::load(&settings.data_dir);
+        let notes = signs::load(&settings.data_dir);
         Monitor {
             settings,
             procs: Procs::new(),
@@ -442,11 +510,15 @@ impl Monitor {
             conns: HashMap::new(),
             listening: HashMap::new(),
             unsure: HashSet::new(),
+            unlisted: Vec::new(),
             open: HashMap::new(),
             exits: Exits::default(),
             limits,
             intervals,
             limits_stamp: None,
+            notes,
+            noted: util::now(),
+            last_look: 0,
             ticks: 0,
             started: util::now(),
             alerts: Vec::new(),
@@ -467,6 +539,7 @@ impl Monitor {
             }
         };
         self.reload_limits();
+        self.mind_the_gap(now);
         self.procs.refresh();
         self.expire_samples();
         lap("procs");
@@ -479,6 +552,7 @@ impl Monitor {
                 .iter()
                 .filter(|j| j.ended.is_none())
                 .flat_map(|j| j.pids.iter().copied())
+                .chain(self.unlisted.iter().copied())
                 .collect();
             self.sampled = pids
                 .iter()
@@ -507,6 +581,29 @@ impl Monitor {
                 &b.key,
             ))
         });
+        if now - self.noted >= NOTE_EVERY {
+            self.note_down();
+        }
+    }
+
+    /// Looks are a few seconds apart. After a longer break (the computer
+    /// slept) nobody knows what the jobs did, and most did nothing: that is
+    /// no reason to call them stuck.
+    fn mind_the_gap(&mut self, now: i64) {
+        let hole = now - self.last_look;
+        if self.last_look > 0 && hole > HOLE {
+            for job in self.jobs.iter_mut().filter(|j| j.ended.is_none()) {
+                job.skip(hole);
+            }
+        }
+        self.last_look = now;
+    }
+
+    /// Notes what was measured, for the next vitals that looks. Losing a
+    /// note only makes the next look less sure, so a failure is no error.
+    pub fn note_down(&mut self) {
+        self.noted = util::now();
+        let _ = signs::save(&self.settings.data_dir, &self.jobs, self.noted);
     }
 
     pub fn limits(&self) -> &Limits {
@@ -762,24 +859,38 @@ impl Monitor {
         self.transcripts.values().all(|t| t.caught_up())
     }
 
-    /// For a single look (`vitals list`): believe the files about when each
-    /// job last showed life, instead of watching a few seconds first.
+    /// For a single look (`vitals list`): judge at once, instead of watching
+    /// a few seconds first, and note it down for the next look.
     pub fn settle_now(&mut self) {
-        let now = util::now();
-        for job in &mut self.jobs {
-            if job.last_life.is_some() || job.ended.is_some() {
-                continue;
-            }
-            let written = job.outputs.iter().filter_map(|o| o.modified).max();
-            let base = job
-                .last_output
-                .into_iter()
-                .chain(written)
-                .max()
-                .unwrap_or(job.started);
-            job.last_life = Some(base.max(job.started));
+        for job in self.jobs.iter_mut().filter(|j| j.ended.is_none()) {
+            job.settle();
         }
-        self.judge(now);
+        self.judge(util::now());
+        self.note_down();
+    }
+
+    /// `python job.py &` ends at once and leaves the job running on its own:
+    /// whether that is so for a job that has ended.
+    pub fn goes_on(&self, job: &Job, now: i64) -> GoesOn<'_> {
+        let Some(ended) = job.ended.filter(|_| job.origin != Origin::Detached) else {
+            return GoesOn::No;
+        };
+        let words = squash(&job.command);
+        let left = self.jobs.iter().find(|j| {
+            j.ended.is_none()
+                && j.origin == Origin::Detached
+                && j.session == job.session
+                && (job.started - 5..=ended + 5).contains(&j.started)
+                && !words.is_empty()
+                && squash(&j.command) == words
+        });
+        match left {
+            Some(next) => GoesOn::As(next),
+            None if util::leaves_a_program(&job.command) && now - ended < ALONE_AFTER + 5 => {
+                GoesOn::Maybe
+            }
+            None => GoesOn::No,
+        }
     }
 
     /// The person knows about this ghost: no more alerts for it.
@@ -821,9 +932,9 @@ fn recent_between(job: &Job, from: i64, to: i64) -> Minute {
     {
         sum.lines += m.lines;
         sum.bytes += m.bytes;
-        sum.timeouts += m.timeouts;
-        sum.errors += m.errors;
-        sum.retries += m.retries;
+        sum.timeouts = sum.timeouts.saturating_add(m.timeouts);
+        sum.errors = sum.errors.saturating_add(m.errors);
+        sum.retries = sum.retries.saturating_add(m.retries);
     }
     sum
 }
@@ -844,16 +955,19 @@ fn tracker(p: &crate::procs::Proc) -> bool {
     args.and_then(|(_, rest)| rest.split_whitespace().next()) == Some("track")
 }
 
-/// A command that runs vitals itself, like `vitals watch` or `vitals wait`.
+/// A command that only runs vitals itself, like `vitals watch` or `cd x &&
+/// vitals wait job`. One that runs something else too is a job, and so is
+/// `vitals track -- python job.py`.
 fn is_vitals(command: &str) -> bool {
-    command
-        .split(['&', ';', '|'])
-        .filter_map(|part| part.split_whitespace().next())
-        .any(|program| {
-            let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
-            let name = name.trim_matches('"').to_ascii_lowercase();
-            name == "vitals" || name == "vitals.exe"
-        })
+    let mut found = false;
+    for statement in util::statements(command) {
+        match util::program_of(statement).as_deref() {
+            Some("vitals") if !statement.split_whitespace().any(|w| w == "track") => found = true,
+            Some("cd" | "echo" | "export" | "sleep" | "true" | "date") | None => {}
+            _ => return false,
+        }
+    }
+    found
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {

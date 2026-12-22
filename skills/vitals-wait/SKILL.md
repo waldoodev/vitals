@@ -14,6 +14,7 @@ For a new long batch job that prints counters only to the console, use `vitals t
 1. Start the job in the background as usual and note its task id (Claude Code says "Command running in background with ID: b...").
 2. Start `vitals wait <task id>` in the background too (Claude Code: Bash with `run_in_background`). Then go on with other work, or end your turn. You get one notice when it returns.
    - Where you cannot run things in the background: `vitals wait <job> --timeout 10m` in the foreground. It returns as soon as something happens, or after 10 minutes with how the job is doing. If it is still fine, run it again.
+   - Started with `&` or `nohup`? The task ends at once, but `vitals wait <task id>` follows the job it left running.
    - No task id? Use words from the job's command or title, or its process number: `vitals wait slow-sync.sh`. A "session ID" from Codex or another agent's own terminal is not one Vitals knows. `vitals list` shows the keys it does know.
 3. Read the first line it prints, `STATE: title - why`, and act:
    - `DONE` means a successful exit or a reported completion with no known issue in available output. Check the actual result if output was hidden.
@@ -26,7 +27,7 @@ Exit codes: 0 DONE, 1 any other state it woke for, 3 no job matches (it waits 20
 
 ## Options
 
-- `--stuck-after 30m`: how long with no sign of life (no output, no processor, no disk) before a job counts as stuck. The default is 10 minutes. Give jobs that rest on purpose a longer one.
+- `--stuck-after 30m`: how long with no sign of life (no output, no disk, next to no processor) before a job counts as stuck. The default is 10 minutes. Give jobs that rest on purpose a longer one.
 - `--until done,died,stuck,timeouts,asking`: what wakes you. The default is all of the states above.
 - A hard time limit: `vitals limit <job> 2h --stop` stops the job when it runs past 2 hours (while a `vitals wait` or the Vitals window runs).
 

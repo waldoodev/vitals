@@ -1,7 +1,7 @@
 //! The commands.
 
 use crate::limits::{Limits, parse_duration};
-use crate::monitor::{Job, Monitor, Settings, State, squash};
+use crate::monitor::{GoesOn, Job, Monitor, Origin, Settings, State};
 use crate::tui::{self, Look, Pen};
 use crate::util;
 use clap::{Parser, Subcommand};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
     name = "vitals",
     version,
     about = "See every program your AI agents started, live: what is moving, what is stuck, what timed out, and what the agent only thinks is still running.",
-    after_help = "With no command, opens the window. Try `vitals demo` to see it with made-up jobs."
+    after_help = "With no command, opens the window. Try `vitals demo` to see it with demo jobs."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -63,7 +63,7 @@ enum Command {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<std::ffi::OsString>,
     },
-    /// The window with made-up jobs, to see what it does.
+    /// The window with demo jobs, to see what it does.
     Demo,
     /// Every agent and job, once, as text.
     List {
@@ -109,6 +109,10 @@ enum Command {
         /// Only print the skills.
         #[arg(long)]
         print: bool,
+        /// Only bring skills that are there already up to date. The
+        /// installers do this after an update.
+        #[arg(long, conflicts_with_all = ["undo", "print"])]
+        refresh: bool,
     },
     /// Prints a line each time a job changes state, as it happens. Leave
     /// it open in a terminal, or let an agent read it.
@@ -144,7 +148,7 @@ enum Command {
     },
     /// Draws the window to a file or to the screen, without opening it.
     Snapshot {
-        /// Use the made-up jobs of the demo.
+        /// Use the jobs of the demo.
         #[arg(long)]
         demo: bool,
         #[arg(long, default_value_t = 150)]
@@ -176,9 +180,9 @@ enum Command {
         /// The agent: claude-code.
         agent: String,
     },
-    /// What vitals sees of one program: its parent, its command, the agent
-    /// mark in its environment. For "why is my job not shown?".
-    #[command(hide = true, name = "why-not")]
+    /// Why a program is not in the list, by its process number: its command,
+    /// its parent, and the agent it belongs to.
+    #[command(name = "why-not")]
     WhyNot { pid: u32 },
     /// A pretend job, for trying vitals out.
     #[command(hide = true)]
@@ -317,7 +321,11 @@ pub fn run() -> i32 {
         Some(Command::Status { job, json }) => status(settings, &job, json),
         Some(Command::Hook { agent }) => hook(settings, &agent),
         Some(Command::WhyNot { pid }) => why_not(settings, pid),
-        Some(Command::Setup { undo, print }) => setup(undo, print),
+        Some(Command::Setup {
+            undo,
+            print,
+            refresh,
+        }) => setup(undo, print, refresh),
         Some(Command::Watch {
             only,
             duration,
@@ -408,9 +416,11 @@ fn list(settings: Settings, json: bool) -> i32 {
                     "started": j.started,
                     "ended": j.ended,
                     "exit_code": j.exit_code,
+                    "main_pid": j.main_pid,
                     "pids": j.pids,
                     "last_output": j.last_output,
                     "last_sign_of_life": j.last_life,
+                    "watched_since": j.watched,
                     "cpu_percent": j.cpu,
                     "timeouts_last_5_min": five.timeouts,
                     "errors_last_5_min": five.errors,
@@ -586,7 +596,7 @@ fn wait(mut settings: Settings, text: &str, until: &[String], timeout: Option<&s
     let mut monitor = look_twice(settings);
     // An agent often asks right after starting the job: give it a moment to
     // show up.
-    let key = loop {
+    let mut key = loop {
         match find(&monitor.jobs, text) {
             Ok(j) => break j.key.clone(),
             Err(e) if began.elapsed() >= Duration::from_secs(20) || e.contains("jobs match") => {
@@ -604,14 +614,23 @@ fn wait(mut settings: Settings, text: &str, until: &[String], timeout: Option<&s
             println!("GONE: {text} is no longer listed.");
             return 0;
         };
-        if wanted.contains(&job.state) {
+        let time_is_up = limit.is_some_and(|l| began.elapsed() >= l);
+        let maybe_goes_on = match monitor.goes_on(job, util::now()) {
+            GoesOn::As(next) => {
+                key = next.key.clone();
+                continue;
+            }
+            GoesOn::Maybe => !time_is_up,
+            GoesOn::No => false,
+        };
+        if wanted.contains(&job.state) && !maybe_goes_on {
             println!("{}: {} — {}", job.state.tag(), job.title, job.why);
             if let Some(last) = job.lines.back() {
                 println!("last line: {}", last.text);
             }
             return if job.state == State::Done { 0 } else { 1 };
         }
-        if limit.is_some_and(|l| began.elapsed() >= l) {
+        if time_is_up {
             println!("still {}: {} — {}", job.state.tag(), job.title, job.why);
             return 4;
         }
@@ -630,6 +649,10 @@ fn status(settings: Settings, text: &str, json: bool) -> i32 {
             return 3;
         }
     };
+    let job = match monitor.goes_on(job, util::now()) {
+        GoesOn::As(next) => next,
+        _ => job,
+    };
     let last = job.lines.back().map(|l| l.text.trim().to_string());
     if json {
         let line = serde_json::json!({
@@ -642,6 +665,8 @@ fn status(settings: Settings, text: &str, json: bool) -> i32 {
             "session": job.session,
             "why": job.why,
             "running_for": job.ended.unwrap_or_else(util::now) - job.started,
+            "main_pid": job.main_pid,
+            "pids": job.pids,
             "lines": job.totals.lines,
             "timeouts": job.totals.timeouts,
             "errors": job.totals.errors,
@@ -719,36 +744,24 @@ fn hook(mut settings: Settings, agent: &str) -> i32 {
         let Some(job) = monitor.jobs.iter().find(|j| j.key == key) else {
             return 0;
         };
-        if job.ended.is_some() {
-            // A command like `python job.py &` ends at once and leaves the
-            // job running on its own: follow that one instead.
-            let words = squash(&job.command);
-            let after = job.started - 5;
-            let session = job.session.clone();
-            let on_its_own = monitor.jobs.iter().find(|j| {
-                j.ended.is_none()
-                    && j.origin == crate::monitor::Origin::Detached
-                    && j.session == session
-                    && j.started >= after
-                    && !words.is_empty()
-                    && squash(&j.command) == words
-            });
-            match on_its_own {
-                Some(next) => {
-                    key = next.key.clone();
-                    continue;
-                }
-                None => return 0,
+        match monitor.goes_on(job, util::now()) {
+            GoesOn::As(next) => {
+                key = next.key.clone();
+                continue;
             }
-        }
-        // Claude Code tells the agent itself when a job ends, but late
-        // while the agent is busy (4 minutes, seen here): a ghost is only
-        // news once Claude Code has had plenty of time.
-        let early_ghost =
-            job.state == State::Ghost && job.ghost_since.is_some_and(|t| util::now() - t < 600);
-        if bad.contains(&job.state) && !early_ghost {
-            eprintln!("{}", crate::setup::wake_text(&id, job));
-            return 2;
+            GoesOn::Maybe => {}
+            GoesOn::No if job.ended.is_some() => return 0,
+            GoesOn::No => {
+                // Claude Code tells the agent itself when a job ends, but
+                // late while the agent is busy (4 minutes, seen here): a
+                // ghost is only news once Claude Code has had plenty of time.
+                let early_ghost = job.state == State::Ghost
+                    && job.ghost_since.is_some_and(|t| util::now() - t < 600);
+                if bad.contains(&job.state) && !early_ghost {
+                    eprintln!("{}", crate::setup::wake_text(&id, job));
+                    return 2;
+                }
+            }
         }
         // Gentler than the window: one look every five seconds (a look
         // costs 20 to 40 ms, and one runs for each background job).
@@ -781,13 +794,13 @@ fn why_not(settings: Settings, pid: u32) -> i32 {
     println!("started by an AI agent: {mark}");
     match monitor.jobs.iter().find(|j| j.pids.contains(&pid)) {
         Some(j) => println!("in job {} ({}): {}", j.key, j.state.tag(), j.title),
-        None => println!("in no job"),
+        None => println!("in no job: {}", monitor.why_not(pid)),
     }
     0
 }
 
 /// Tells the agents about vitals, or takes it back.
-fn setup(undo: bool, print: bool) -> i32 {
+fn setup(undo: bool, print: bool, refresh: bool) -> i32 {
     if print {
         for (_, text) in crate::setup::SKILLS {
             println!("{text}");
@@ -798,6 +811,12 @@ fn setup(undo: bool, print: bool) -> i32 {
         eprintln!("vitals: cannot find your home folder");
         return 1;
     };
+    if refresh {
+        for line in crate::setup::refresh(&home) {
+            println!("{line}");
+        }
+        return 0;
+    }
     let said = crate::setup::apply(&home, undo);
     if said.is_empty() {
         println!("No AI agent found here (no ~/.claude, ~/.agents or other agent folder).");
@@ -830,12 +849,12 @@ fn watch(mut settings: Settings, only: Option<&str>, duration: Option<&str>, jso
     settings.enforce = true;
     let began = Instant::now();
     let mut monitor = look_twice(settings);
-    let mut shown: HashMap<String, (State, String)> = HashMap::new();
+    let mut told = Told::default();
     // Jobs that ended before the watch began are old news.
     let from = util::now() - 2;
     for job in &monitor.jobs {
         if job.ended.is_some_and(|e| e < from) {
-            shown.insert(job.key.clone(), (job.state, job.why.clone()));
+            told.news(&job.key, job.state, &job.why, from);
         }
     }
     if !json {
@@ -850,18 +869,14 @@ fn watch(mut settings: Settings, only: Option<&str>, duration: Option<&str>, jso
             if !words.iter().all(|w| text.contains(w.as_str())) {
                 continue;
             }
-            // A new state, or the same bad state with a new reason.
-            let changed = match shown.get(&job.key) {
-                None => true,
-                Some((state, why)) => {
-                    *state != job.state
-                        || (job.state.alarming() && first_words(why) != first_words(&job.why))
-                }
-            };
-            if !changed {
+            let now = util::now();
+            let age = job.ended.unwrap_or(now) - job.started;
+            if words.is_empty() && told.leaves_out(&job.key, &job.origin, job.state, age) {
                 continue;
             }
-            shown.insert(job.key.clone(), (job.state, job.why.clone()));
+            if !told.news(&job.key, job.state, &job.why, now) {
+                continue;
+            }
             if json {
                 let line = serde_json::json!({
                     "at": util::now(),
@@ -892,6 +907,49 @@ fn watch(mut settings: Settings, only: Option<&str>, duration: Option<&str>, jso
     }
 }
 
+/// What `vitals watch` has said about each job.
+#[derive(Default)]
+struct Told {
+    last: HashMap<String, (State, String)>,
+    /// A change it has not mentioned yet, and since when it holds.
+    held: HashMap<String, (State, i64)>,
+}
+
+impl Told {
+    /// Most commands an agent waits for take seconds, and it sees for itself
+    /// how they went. One that takes longer or gets into trouble is told.
+    fn leaves_out(&self, key: &str, origin: &Origin, state: State, age: i64) -> bool {
+        *origin == Origin::Command && !state.alarming() && age < 60 && !self.last.contains_key(key)
+    }
+
+    /// Whether there is news: a new state, or the same bad state with a new
+    /// reason. A job that works, rests and works again is fine all along, so
+    /// a change between two such states has to hold for a minute.
+    fn news(&mut self, key: &str, state: State, why: &str, now: i64) -> bool {
+        let fine = |s: State| !s.alarming() && !s.ended();
+        let news = match self.last.get(key) {
+            None => true,
+            Some((last, old)) if *last == state => {
+                self.held.remove(key);
+                state.alarming() && first_words(old) != first_words(why)
+            }
+            Some((last, _)) if fine(*last) && fine(state) => {
+                let held = self.held.entry(key.into()).or_insert((state, now));
+                if held.0 != state {
+                    *held = (state, now);
+                }
+                now - held.1 >= 60
+            }
+            Some(_) => true,
+        };
+        if news {
+            self.held.remove(key);
+            self.last.insert(key.into(), (state, why.into()));
+        }
+        news
+    }
+}
+
 /// The start of a reason, without the numbers that change every second.
 fn first_words(why: &str) -> String {
     why.split(['.', ':'])
@@ -908,7 +966,7 @@ fn limit(settings: Settings, matches: Option<String>, time: Option<String>, stop
     let Some(matches) = matches else {
         if limits.rules.is_empty() {
             println!(
-                "No time limits. Example: vitals limit '*' 4h, or vitals limit fetch_trades 30m --stop"
+                "No time limits. Example: vitals limit '*' 4h, or vitals limit fetch_prices 30m --stop"
             );
         }
         for rule in &limits.rules {
@@ -1080,5 +1138,45 @@ mod tests {
         let cli =
             Cli::try_parse_from(["vitals", "--look", "monitor"]).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(cli.look, Look::Monitor);
+    }
+
+    #[test]
+    fn short_commands_of_the_agent_do_not_fill_the_watch() {
+        let mut told = Told::default();
+        let left_out =
+            |told: &Told, state, age| told.leaves_out("ls", &Origin::Command, state, age);
+        assert!(left_out(&told, State::Busy, 5));
+        assert!(left_out(&told, State::Done, 8));
+        assert!(!told.leaves_out("job", &Origin::Detached, State::Done, 8));
+        // One that takes longer or asks something is told, and so is its end.
+        assert!(!left_out(&told, State::Busy, 60));
+        assert!(!left_out(&told, State::Asking, 12));
+        assert!(told.news("ls", State::Asking, "Waiting for input", 12));
+        assert!(!left_out(&told, State::Done, 20));
+    }
+
+    #[test]
+    fn a_job_with_a_steady_rhythm_does_not_fill_the_watch() {
+        let mut told = Told::default();
+        // It prints for 35 seconds and rests for 40, for an hour.
+        let rhythm = |at: i64| match at % 75 {
+            0..35 => State::Live,
+            _ => State::Quiet,
+        };
+        let lines = (0..3600)
+            .filter(|&at| told.news("a", rhythm(at), "quiet for 31s", at))
+            .count();
+        assert_eq!(lines, 1);
+        // Trouble and the end are told at once.
+        assert!(told.news("a", State::Stuck, "no output for 10m 00s", 3600));
+        assert!(!told.news("a", State::Stuck, "no output for 10m 01s", 3601));
+        assert!(told.news("a", State::Live, "printing", 3700));
+        assert!(told.news("a", State::Done, "ended", 3701));
+        // So is a change that lasts.
+        assert!(told.news("b", State::Live, "printing", 0));
+        assert!(!told.news("b", State::Quiet, "quiet", 1));
+        assert!(!told.news("b", State::Quiet, "quiet", 60));
+        assert!(told.news("b", State::Quiet, "quiet", 61));
+        assert!(!told.news("b", State::Quiet, "quiet", 200));
     }
 }

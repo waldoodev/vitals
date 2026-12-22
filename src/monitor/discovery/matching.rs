@@ -28,8 +28,13 @@ pub(super) fn best_command<'a>(
             continue;
         }
         match best {
-            Some((high, owner, _)) if score <= high => {
-                ambiguous |= score == high && session != owner;
+            Some((high, _, _)) if score < high => {}
+            Some((high, owner, other)) if score == high => {
+                ambiguous |= session != owner;
+                // The same command once more: it is the one closest in time.
+                if start.abs_diff(command.at) < start.abs_diff(other.at) {
+                    best = Some((score, session, command));
+                }
             }
             _ => {
                 best = Some((score, session, command));
@@ -162,5 +167,15 @@ mod tests {
         let c = command("python analyze.py", 100);
         assert!(best_command(&c.command, 101, &[("one", &c), ("two", &c)]).is_none());
         assert!(best_command(&c.command, 101, &[("one", &c), ("one", &c)]).is_some());
+    }
+
+    #[test]
+    fn of_the_same_command_run_again_the_closest_in_time_counts() {
+        let runs = [100, 200, 290].map(|at| command("python analyze.py", at));
+        let runs = runs.iter().map(|c| ("one", c)).collect::<Vec<_>>();
+        for (start, at) in [(101, 100), (201, 200), (291, 290)] {
+            let found = best_command("python analyze.py", start, &runs);
+            assert_eq!(found.map(|(_, c)| c.at), Some(at));
+        }
     }
 }

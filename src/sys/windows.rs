@@ -11,8 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 type Handle = *mut c_void;
 
@@ -53,6 +53,9 @@ unsafe extern "system" {
     fn GetFinalPathNameByHandleW(handle: Handle, buffer: *mut u16, length: u32, flags: u32) -> u32;
     fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
     fn TerminateProcess(handle: Handle, code: u32) -> i32;
+    fn GetCurrentThread() -> Handle;
+    fn QueryProcessCycleTime(process: Handle, cycles: *mut u64) -> i32;
+    fn QueryThreadCycleTime(thread: Handle, cycles: *mut u64) -> i32;
 }
 
 #[link(name = "ntdll")]
@@ -501,6 +504,37 @@ impl Drop for Exits {
             unsafe { CloseHandle(*handle as Handle) };
         }
     }
+}
+
+pub fn cpu_cycles(pid: u32) -> Option<u64> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut cycles = 0;
+    let ok = unsafe { QueryProcessCycleTime(handle, &mut cycles) } != 0;
+    unsafe { CloseHandle(handle) };
+    ok.then_some(cycles)
+}
+
+/// The counter runs at a fixed speed. This thread finds it out by being
+/// busy for a millisecond, and takes the best of a few tries in case it was
+/// interrupted.
+pub fn cycles_per_ms() -> f64 {
+    static SPEED: OnceLock<f64> = OnceLock::new();
+    *SPEED.get_or_init(|| {
+        let me = unsafe { GetCurrentThread() };
+        (0..3)
+            .map(|_| {
+                let (mut before, mut after) = (0u64, 0u64);
+                let clock = Instant::now();
+                unsafe { QueryThreadCycleTime(me, &mut before) };
+                while clock.elapsed() < Duration::from_millis(1) {}
+                unsafe { QueryThreadCycleTime(me, &mut after) };
+                after.saturating_sub(before) as f64 / (clock.elapsed().as_secs_f64() * 1000.0)
+            })
+            .fold(1.0, f64::max)
+    })
 }
 
 pub fn stop(pid: u32) -> bool {

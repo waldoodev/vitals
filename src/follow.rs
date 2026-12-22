@@ -3,6 +3,7 @@
 //! The file is opened for reading only, and on Windows with every sharing
 //! right, so the program writing it never notices.
 
+use crate::classify::Reader;
 use crate::util;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -27,6 +28,8 @@ pub struct Follow {
     pub missing: bool,
     /// An agent's transcript: each line is turned into what the agent did.
     pub transcript: bool,
+    /// Knows the lines so far: what is news in the next one.
+    pub reader: Reader,
 }
 
 #[derive(Default)]
@@ -50,6 +53,7 @@ impl Follow {
             started: false,
             missing: false,
             transcript: false,
+            reader: Reader::default(),
         }
     }
 
@@ -103,6 +107,7 @@ impl Follow {
             // Emptied or replaced: start again from the top.
             self.offset = 0;
             self.partial.clear();
+            self.reader = Reader::default();
         }
         self.size = size;
         if size == self.offset {
@@ -113,6 +118,7 @@ impl Follow {
             return fresh;
         };
         let from_middle = first && self.offset > 0;
+        self.reader.late |= from_middle;
         self.offset += chunk.len() as u64;
         if !first {
             fresh.bytes = chunk.len() as u64;

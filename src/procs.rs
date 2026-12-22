@@ -9,7 +9,8 @@
 //! times), Git Bash's own process list (which keeps the real tree), and what
 //! this program remembers from earlier looks.
 
-use crate::util;
+use crate::{sys, util};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -39,6 +40,10 @@ pub struct Proc {
     pub cpu: f32,
     /// Bytes read and written on disk since the last look.
     pub io: u64,
+    /// Processor time used in its whole life, in milliseconds.
+    pub cpu_time: u64,
+    /// Bytes read and written in its whole life.
+    pub io_total: u64,
     pub memory: u64,
     pub alive: bool,
     pub ended_at: Option<i64>,
@@ -48,6 +53,39 @@ impl Proc {
     /// Whether its environment could be read (for the agent mark).
     pub fn env_read(&self) -> bool {
         self.env_read
+    }
+}
+
+/// How much processor a program has used in its whole life: in cycles where
+/// the system counts them, else in milliseconds. Only the difference of two
+/// readings means anything.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CpuUsed {
+    count: u64,
+    cycles: bool,
+}
+
+impl CpuUsed {
+    /// Milliseconds used since an `earlier` reading.
+    pub fn since(self, earlier: CpuUsed) -> u64 {
+        if self.cycles != earlier.cycles {
+            return 0;
+        }
+        self.minus(earlier.count)
+    }
+
+    /// Milliseconds used in its whole life.
+    pub fn whole(self) -> u64 {
+        self.minus(0)
+    }
+
+    fn minus(self, count: u64) -> u64 {
+        let used = self.count.saturating_sub(count);
+        if self.cycles {
+            (used as f64 / sys::cycles_per_ms()) as u64
+        } else {
+            used
+        }
     }
 }
 
@@ -99,6 +137,25 @@ impl Procs {
         self.me
     }
 
+    #[cfg(test)]
+    pub fn i_am(mut self, pid: u32) -> Procs {
+        self.me = pid;
+        self
+    }
+
+    /// Reads the finest processor counter there is for `p`.
+    pub fn cpu_used(&self, p: &Proc) -> CpuUsed {
+        let cycles = self
+            .system
+            .is_some()
+            .then(|| sys::cpu_cycles(p.pid))
+            .flatten();
+        CpuUsed {
+            count: cycles.unwrap_or(p.cpu_time),
+            cycles: cycles.is_some(),
+        }
+    }
+
     /// Takes a new look at every program.
     pub fn refresh(&mut self) {
         let now = util::now();
@@ -139,6 +196,10 @@ impl Procs {
                 start,
                 cpu: p.cpu_usage(),
                 io: disk.read_bytes + disk.written_bytes,
+                cpu_time: p.accumulated_cpu_time(),
+                io_total: disk
+                    .total_read_bytes
+                    .saturating_add(disk.total_written_bytes),
                 memory: p.memory(),
                 alive: true,
                 ended_at: None,
@@ -237,18 +298,37 @@ impl Procs {
                 p.parent = pick;
             }
         }
+        let living_parent = |p: &Proc| {
+            p.raw_parent.filter(|pp| {
+                *pp != p.pid
+                    && started_before(*pp, p.start)
+                    && snapshot.get(pp).is_some_and(|(_, alive)| *alive)
+            })
+        };
         // Git Bash knows better than a parent that only passed the job on.
         for (child, parent) in &self.msys {
-            if let Some(p) = self.all.get(child)
-                && p.raw_parent
-                    .is_none_or(|rp| !snapshot.get(&rp).is_some_and(|(_, alive)| *alive))
-                && started_before(*parent, p.start)
-                && *parent != *child
-            {
-                let parent = *parent;
-                if let Some(p) = self.all.get_mut(child) {
-                    p.parent = Some(parent);
+            let Some(mut p) = self.all.get(child) else {
+                continue;
+            };
+            if let Some(above) = living_parent(p) {
+                // `env python job.py`: `env` stays to wait for Python, which
+                // took its place in Git Bash's list. What started `env` is
+                // the parent, and Windows has lost sight of it.
+                match self.all.get(&above) {
+                    Some(env) if above != *parent && !self.msys.contains_key(&above) => p = env,
+                    _ => continue,
                 }
+                if living_parent(p).is_some() {
+                    continue;
+                }
+            }
+            let pid = p.pid;
+            if pid != *parent
+                && started_before(*parent, p.start)
+                && !self.ancestors(*parent).contains(&pid)
+                && let Some(p) = self.all.get_mut(&pid)
+            {
+                p.parent = Some(*parent);
             }
         }
         self.children.clear();
@@ -474,6 +554,8 @@ pub fn fake(pid: u32, parent: Option<u32>, name: &str, cmd: &str, start: i64) ->
         start,
         cpu: 0.0,
         io: 0,
+        cpu_time: 0,
+        io_total: 0,
         memory: 0,
         alive: true,
         ended_at: None,
@@ -497,6 +579,28 @@ I     774     759     752      30012  ?         197609 18:31:15 /usr/bin/bash
         assert_eq!(parents.get(&30012), Some(&12992));
         assert_eq!(parents.get(&18472), Some(&30012));
         assert_eq!(parents.get(&36952), None);
+    }
+
+    /// `env X=1 python job.py` in a Git Bash script. Python stands right
+    /// under the script in Git Bash's list. In the one of Windows `env` is
+    /// between them, and its own parent has ended.
+    #[test]
+    fn a_program_started_through_env_stays_with_its_script() {
+        let mut procs = Procs::from_list(vec![
+            fake(5, None, "explorer.exe", "explorer", 10),
+            fake(10, Some(5), "bash.exe", "bash queue.sh", 100),
+            fake(20, Some(15), "env.exe", "env X=1 python job.py", 160),
+            fake(30, Some(20), "python.exe", "python job.py", 160),
+            fake(40, Some(10), "sleep.exe", "sleep 20", 170),
+        ]);
+        assert_eq!(procs.descendants(10), [40]);
+        procs.msys = HashMap::from([(30, 10), (40, 10)]);
+        procs.link();
+        assert_eq!(procs.descendants(10), [20, 40, 30]);
+        assert_eq!(procs.ancestors(30), [20, 10, 5]);
+        // The next look finds the same.
+        procs.link();
+        assert_eq!(procs.ancestors(30), [20, 10, 5]);
     }
 
     #[test]

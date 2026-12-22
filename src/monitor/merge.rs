@@ -1,6 +1,6 @@
 //! Merge a discovery pass with job history. Keys identify a run across
 //! refreshes, while PIDs can move from a shell to a recorded task.
-use super::{Counts, Follow, Found, Job, Limits, Monitor, Origin, State, same_path};
+use super::{Counts, Follow, Found, Job, Limits, Monitor, Origin, State, Trouble, same_path};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 impl Monitor {
@@ -21,7 +21,11 @@ impl Monitor {
             if let Some(&i) = index.get(&f.key) {
                 self.jobs[i].refresh(f);
             } else {
-                self.jobs.push(Job::from_found(f, &self.limits, now));
+                let mut job = Job::from_found(f, &self.limits, now);
+                if let Some(note) = self.notes.get(&job.key) {
+                    job.recall(note);
+                }
+                self.jobs.push(job);
             }
         }
         let keep = self.settings.keep_ended;
@@ -153,10 +157,17 @@ impl Job {
             minutes: VecDeque::new(),
             totals: Counts::default(),
             progress: None,
-            earlier_errors: [0; 3],
+            counters: Default::default(),
+            earlier_trouble: Trouble::NONE,
             final_read: false,
             last_output: None,
             last_life: None,
+            watched: now,
+            sign: None,
+            worked_since: None,
+            meter: Default::default(),
+            recalled: None,
+            loop_seen: None,
             longest_gap: 0,
             interval: None,
             next_check: None,
@@ -172,16 +183,18 @@ impl Job {
             ghost_since: f.ghost_since,
             stopped_by_limit: false,
             stopped_by_you: false,
-            seen_life: false,
             listens: Vec::new(),
             agent_done: f.agent_done,
             shells_left: 0,
             prompt: None,
             looping: None,
+            sleeping: None,
+            pauses: Default::default(),
+            rested_at: None,
             known_pids: HashSet::new(),
             spawns: VecDeque::new(),
-            sleeping: None,
-            sleeps_seen: 0,
+            commands: HashSet::new(),
+            new_commands: VecDeque::new(),
         }
     }
 }

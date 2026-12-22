@@ -9,10 +9,11 @@ Start with a read-only check. Confirm the job identity, latest checkpoint, expec
 
 ## STUCK
 
-No output, no processor and no disk for the stuck time (10 minutes unless `--stuck-after` says otherwise). The line says what it found, for example "holds a network connection that sends nothing" or "only runs `sleep 5` again and again".
+No sign of life for the stuck time while Vitals watched (10 minutes unless `--stuck-after` says otherwise): no output, no disk, and less processor than even a script that asks a web service every few seconds uses. The line says what it found, for example "Open connection to 203.0.113.7:443. Check for a call with no timeout." or "it only runs `sleep 5` again and again".
 
 - Check for a long network request, database lock or stalled pipe. Report which evidence supports the diagnosis.
 - A loop that only waits for something that will not come: check what it waits for (a file, a port, another job) before you run it again.
+- If you check its processor yourself, take the job's own program: `main_pid` in `vitals status <job> --json`. A queue or wrapper around it can be busy while the job hangs.
 - If it rests deliberately, check its next expected update. The user can set the expected interval with `I` on that job or use a longer `--stuck-after`.
 
 ## ASKING

@@ -13,7 +13,7 @@ mod windows;
 /// A network connection a program holds open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conn {
-    /// "104.18.12.5:443"
+    /// "203.0.113.7:443"
     pub remote: String,
     /// To this computer itself (a local database, a local server).
     pub local: bool,
@@ -145,6 +145,33 @@ impl Exits {
     }
 }
 
+/// Processor cycles a program has used in its whole life. Only Windows needs
+/// them: its clock for processor time moves in steps of 15.6 ms and misses
+/// most of the short work a quiet program does.
+pub fn cpu_cycles(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::cpu_cycles(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// How many of those cycles make a millisecond.
+pub fn cycles_per_ms() -> f64 {
+    #[cfg(windows)]
+    {
+        windows::cycles_per_ms()
+    }
+    #[cfg(not(windows))]
+    {
+        1.0
+    }
+}
+
 /// Stops one program. Only ever called when the person asked for it.
 pub fn stop(pid: u32) -> bool {
     #[cfg(windows)]
@@ -177,6 +204,26 @@ mod tests {
    1: 0100007F:8C2A 0100007F:1F40 01 00000000:00000000 00:00000000 00000000  1000        0 41200 1 0000000000000000 20 4 30 10 -1";
         // Port 0x1F40 = 8000 listens; the second row is a connection.
         assert_eq!(parse_listening(text), vec![(41123, 8000)]);
+    }
+
+    /// Work far below one step of the usual clock is counted.
+    #[cfg(windows)]
+    #[test]
+    fn short_work_is_counted_in_cycles() {
+        let me = std::process::id();
+        let spin = |ms: u64| {
+            let clock = std::time::Instant::now();
+            while clock.elapsed() < std::time::Duration::from_millis(ms) {}
+        };
+        let before = cpu_cycles(me).expect("this program");
+        for _ in 0..10 {
+            spin(2);
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        let used = (cpu_cycles(me).expect("this program") - before) as f64 / cycles_per_ms();
+        // Other tests run at the same time, so there may be more.
+        assert!(used >= 15.0, "{used} ms");
+        assert_eq!(cpu_cycles(u32::MAX - 3), None);
     }
 
     /// This test program listens on a port, and is seen doing it.
