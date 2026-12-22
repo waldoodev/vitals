@@ -177,8 +177,13 @@ pub fn background_task(event: &Value) -> Option<String> {
             return Some(id.to_string());
         }
     }
-    // "Command running in background with ID: b1x2" or "(ID: b1x2)".
-    let text = response.to_string();
+    // "Command running in background with ID: b1x2" or "(ID: b1x2)", as
+    // Claude Code's own words. A command can print the same words about
+    // another session's task, from a log for example.
+    let text = response
+        .as_str()
+        .or_else(|| response[0]["text"].as_str())
+        .filter(|text| text.starts_with("Command "))?;
     let at = text
         .find("with ID: ")
         .map(|i| i + 9)
@@ -553,6 +558,19 @@ mod tests {
             "tool_response": {"stdout": "ok", "stderr": ""}
         });
         assert_eq!(background_task(&foreground), None);
+        // Seen on 2026-12-22: a search through another session's log woke
+        // this session for a job that was not its own.
+        let quoted = "Command running in background with ID: bwpfl27c3";
+        for printed in [
+            json!({"stdout": quoted, "stderr": ""}),
+            json!(format!("=== log\n{quoted}")),
+        ] {
+            let search = json!({"tool_name": "Bash", "tool_response": printed});
+            assert_eq!(background_task(&search), None);
+        }
+        let text =
+            json!({"tool_name": "Bash", "tool_response": [{"type": "text", "text": quoted}]});
+        assert_eq!(background_task(&text).as_deref(), Some("bwpfl27c3"));
         let edit = json!({"tool_name": "Edit", "tool_response": "with ID: x1"});
         assert_eq!(background_task(&edit), None);
     }

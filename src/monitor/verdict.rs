@@ -59,6 +59,43 @@ pub(super) fn loops_wait_for_work(jobs: &mut [Job]) {
     }
 }
 
+/// A subagent writes nothing while it waits for a job it started itself. If
+/// that job hangs, the job says so. A server never ends: nobody waits for it.
+pub(super) fn subagents_wait_for_work(jobs: &mut [Job]) {
+    // A subagent can wait for a subagent that waits itself.
+    let mut changed = true;
+    while std::mem::take(&mut changed) {
+        for index in 0..jobs.len() {
+            let job = &jobs[index];
+            let (
+                State::Stuck,
+                Origin::Task {
+                    id,
+                    kind: TaskKind::Agent,
+                },
+            ) = (job.state, &job.origin)
+            else {
+                continue;
+            };
+            let Some(work) = jobs.iter().find(|other| {
+                other.by_agent.as_ref() == Some(id)
+                    && other.session == job.session
+                    && other.ended.is_none()
+                    && !matches!(other.state, State::Stuck | State::Ghost | State::Serving)
+            }) else {
+                continue;
+            };
+            let why = format!(
+                "waits for \"{}\", which it started and which still runs.",
+                util::fit(&work.title, 50)
+            );
+            jobs[index].state = State::Quiet;
+            jobs[index].why = why;
+            changed = true;
+        }
+    }
+}
+
 pub(super) fn verdict(job: &Job, now: i64, base_stuck: i64) -> (State, String) {
     if let Some(since) = job.ghost_since {
         let ago = util::dur(now - since);

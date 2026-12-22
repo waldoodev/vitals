@@ -280,6 +280,25 @@ mod tests {
         );
     }
 
+    /// Lines from real jobs that had gone well.
+    #[test]
+    fn a_year_and_a_count_of_nothing_are_no_trouble() {
+        let title = "Fix Canon, Epson, HP Printer Offline Errors 2026 Guide";
+        assert_eq!(count(title), Trouble::NONE);
+        assert_eq!(count("errors 2026, ok 7"), Trouble::NONE);
+        assert_eq!(count("errors: 2026"), errors(2026));
+        assert_eq!(
+            count("units finished: 13 (ok 13, timeout / cap 0, other 0)"),
+            Trouble::NONE
+        );
+        assert_eq!(
+            count("units finished: 19 (ok 7, timeout / cap 12, other 0)"),
+            timeouts(12)
+        );
+        // Not in a row of counts: it happened.
+        assert_eq!(count("unit 4: timeout / attempt 3"), timeouts(1));
+    }
+
     #[test]
     fn totals_of_several_workers_and_of_a_new_stage_are_told_apart() {
         // Two workers, a total each.

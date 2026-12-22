@@ -61,6 +61,8 @@ A job is called STUCK after ten minutes without a sign of life. A sign of life i
 
 A loop that starts the same short commands again and again, like `sleep 5` and `curl localhost:3000`, shows no sign of life by that. If it starts something new each time, it works through a list and is fine. If it waits for a program it started itself, that program is what counts.
 
+A subagent is silent while it waits for a job it started, so then the job is what counts. If you pause a subagent and let it go on later, it counts as running again, and so do its jobs.
+
 Only silence that Vitals has watched can make a job STUCK. If a job has been quiet for long already, the first `vitals list` or `vitals status` only says `no output for 1h 15m. One short look cannot tell if it works.` Ask again some minutes later. Within an hour the next look goes on from the first one, and so do the window and the hook. If the job started something in between, Vitals says so and starts over, because nobody saw what that did. Time the computer was asleep doesn't count.
 
 ### Jobs that rest on purpose

@@ -721,16 +721,14 @@ fn hook(mut settings: Settings, agent: &str) -> i32 {
     let began = Instant::now();
     let mut monitor = look_twice(settings);
     // The task is written down a moment after the command returns.
-    let key = loop {
-        match find(&monitor.jobs, &id) {
-            Ok(j) => break j.key.clone(),
-            Err(_) if began.elapsed() < Duration::from_secs(30) => {
-                std::thread::sleep(Duration::from_secs(1));
-                monitor.tick();
-            }
-            Err(_) => return 0,
+    let mut key = format!("task:{id}");
+    while !monitor.jobs.iter().any(|j| j.key == key) {
+        if began.elapsed() >= Duration::from_secs(30) {
+            return 0;
         }
-    };
+        std::thread::sleep(Duration::from_secs(1));
+        monitor.tick();
+    }
     let bad = [
         State::Stuck,
         State::Asking,
@@ -739,7 +737,8 @@ fn hook(mut settings: Settings, agent: &str) -> i32 {
         State::Ghost,
         State::Left,
     ];
-    let mut key = key;
+    // One look can be wrong. Only what the next look says too is worth a turn.
+    let mut before = None;
     loop {
         let Some(job) = monitor.jobs.iter().find(|j| j.key == key) else {
             return 0;
@@ -757,10 +756,12 @@ fn hook(mut settings: Settings, agent: &str) -> i32 {
                 // ghost is only news once Claude Code has had plenty of time.
                 let early_ghost = job.state == State::Ghost
                     && job.ghost_since.is_some_and(|t| util::now() - t < 600);
-                if bad.contains(&job.state) && !early_ghost {
+                let now = (bad.contains(&job.state) && !early_ghost).then_some(job.state);
+                if now.is_some() && now == before {
                     eprintln!("{}", crate::setup::wake_text(&id, job));
                     return 2;
                 }
+                before = now;
             }
         }
         // Gentler than the window: one look every five seconds (a look

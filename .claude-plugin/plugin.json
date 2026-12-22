@@ -1,6 +1,6 @@
 {
   "name": "vitals",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Wakes Claude when a background job hangs, asks for input or keeps timing out, and gives it skills to check on jobs and fix them. Needs the vitals program: see skills/vitals-install.",
   "author": { "name": "Waldoo", "url": "https://github.com/waldoodev" },
   "homepage": "https://github.com/waldoodev/vitals",

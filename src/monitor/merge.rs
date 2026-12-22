@@ -1,6 +1,7 @@
 //! Merge a discovery pass with job history. Keys identify a run across
 //! refreshes, while PIDs can move from a shell to a recorded task.
 use super::{Counts, Follow, Found, Job, Limits, Monitor, Origin, State, Trouble, same_path};
+use crate::claude::TaskKind;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 impl Monitor {
@@ -97,6 +98,20 @@ impl Job {
         self.by_agent = f.by_agent;
         if !f.title.is_empty() {
             self.title = f.title;
+        }
+        // A subagent can be resumed, and end again. Only its agent knows.
+        let subagent = matches!(
+            self.origin,
+            Origin::Task {
+                kind: TaskKind::Agent,
+                ..
+            }
+        );
+        if subagent && self.ended != f.ended {
+            self.ended = None;
+            self.end_note = None;
+            self.exit_code = None;
+            self.final_read = false;
         }
         if f.ended.is_some() {
             // The program may exit before the agent reports the outcome.

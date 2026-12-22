@@ -6,12 +6,15 @@ use crate::claude::{self, Command, Task, TaskKind, Transcript};
 use crate::monitor::{Found, GHOST_AFTER, Origin, Session, Settings, is_vitals, same_path};
 use crate::procs::{Proc, Procs};
 use crate::util;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 const TRANSCRIPT_BUDGET: u64 = 96 << 20;
 const SUBAGENT_AGE: i64 = 3 * 86_400;
 const TASK_AGE: i64 = 7 * 86_400;
+/// A subagent that still writes this long after its end was resumed.
+const WRITES_ON: i64 = 30;
 
 /// Keep only the transcripts of live windows. In particular an unread tail
 /// from a closed session must not keep one-shot commands waiting forever.
@@ -52,6 +55,9 @@ pub(super) fn windows<'a>(
         .into_iter()
         .map(|(info, paths)| {
             let mut window = Window::new(info);
+            for (path, _) in &paths {
+                window.resumes(&transcripts[path]);
+            }
             for (path, by_agent) in paths {
                 window.read(&transcripts[&path], by_agent);
             }
@@ -82,6 +88,8 @@ pub(super) struct Window<'a> {
     last_activity: Option<i64>,
     caught_up: bool,
     subagent_files: HashMap<String, PathBuf>,
+    /// When each subagent was last known to be at work again.
+    resumed: HashMap<String, i64>,
     tasks: HashMap<String, Task>,
     commands: Vec<&'a Command>,
 }
@@ -94,6 +102,7 @@ impl<'a> Window<'a> {
             last_activity: None,
             caught_up: true,
             subagent_files: HashMap::new(),
+            resumed: HashMap::new(),
             tasks: HashMap::new(),
             commands: Vec::new(),
         }
@@ -107,6 +116,21 @@ impl<'a> Window<'a> {
         self.commands.iter().map(|&c| (self.key.as_str(), c))
     }
 
+    /// Goes before `read`: the end of a subagent and its resume can stand in
+    /// different transcripts. You can also resume one by writing to it
+    /// yourself. Then only its own transcript, which grows again, tells.
+    fn resumes(&mut self, log: &Transcript) {
+        let told = log.resumed.iter().map(|(id, at)| (id, *at));
+        let writes = log
+            .by_agent
+            .iter()
+            .zip(log.last_line_at.map(|at| at - WRITES_ON));
+        for (id, at) in told.chain(writes) {
+            let last = self.resumed.entry(id.clone()).or_insert(at);
+            *last = at.max(*last);
+        }
+    }
+
     fn read(&mut self, log: &'a Transcript, by_agent: Option<String>) {
         self.caught_up &= log.caught_up();
         if let Some(id) = by_agent {
@@ -116,10 +140,16 @@ impl<'a> Window<'a> {
         }
         self.commands.extend(&log.commands);
         for (id, task) in &log.tasks {
-            self.tasks
-                .entry(id.clone())
-                .and_modify(|stored| stored.merge(task))
-                .or_insert_with(|| task.clone());
+            let mut task = task.clone();
+            if let Some(&at) = self.resumed.get(id) {
+                task.resume(at);
+            }
+            match self.tasks.entry(id.clone()) {
+                Entry::Occupied(mut stored) => stored.get_mut().merge(&task),
+                Entry::Vacant(free) => {
+                    free.insert(task);
+                }
+            }
         }
     }
 
@@ -455,6 +485,14 @@ impl Scan<'_> {
         if !job.pids.is_empty() {
             job.root = job.pids.first().copied();
             job.main_pid = self.main_of(&job.pids);
+        } else if let Some(ended) = task.output.as_deref().and_then(killed_at) {
+            // Stopping a subagent kills its shells, and no notice follows.
+            if self.now - ended >= self.settings.keep_ended {
+                return;
+            }
+            job.ended = Some(ended.max(task.started));
+            job.end_note = Some("killed".into());
+            job.believed_running = false;
         } else if self.first_look
             || !window.caught_up
             || self.now - task.started < 30
@@ -519,5 +557,90 @@ impl Scan<'_> {
             }
         }
         pids
+    }
+}
+
+/// When Claude Code killed the shell that wrote this output: it leaves
+/// `[killed]` as the last line. Only asked once no program is left.
+fn killed_at(output: &Path) -> Option<i64> {
+    const MARK: &[u8] = b"[killed]";
+    let mut file = std::fs::File::open(output).ok()?;
+    let meta = file.metadata().ok()?;
+    file.seek(SeekFrom::Start(meta.len().saturating_sub(64)))
+        .ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    let line = tail.trim_ascii_end().rsplit(|b| *b == b'\n').next()?;
+    (line.trim_ascii() == MARK).then(|| meta.modified().ok().map(util::unix_of))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_killed_shell_is_known_by_its_last_line() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("b1.output");
+        for (text, killed) in [
+            ("\n[killed]\n", true),
+            ("one\r\ntwo\r\n[killed]\r\n", true),
+            ("[killed]", true),
+            ("[killed]\nstarted again\n", false),
+            ("worker 3 was [killed]\n", false),
+            ("", false),
+        ] {
+            std::fs::write(&path, text).expect("write");
+            assert_eq!(killed_at(&path).is_some(), killed, "{text:?}");
+        }
+        assert!(killed_at(&dir.path().join("none")).is_none());
+    }
+
+    /// Written to directly, a finished subagent leaves no note of its
+    /// resume. Its own transcript grows again.
+    #[test]
+    fn a_subagent_that_writes_on_after_its_end_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = |name: &str, by: Option<&str>, lines: &[&str]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, lines.join("\n") + "\n").expect("write");
+            let mut t = Transcript::new(path, by.map(str::to_string));
+            t.poll(1 << 20);
+            t
+        };
+        let id = "a7581374f85f3709c";
+        let main = log(
+            "main.jsonl",
+            None,
+            &[
+                r#"{"type":"user","timestamp":"2026-12-22T12:00:00.000Z","message":{"content":"<task-notification>\n<task-id>a7581374f85f3709c</task-id>\n<status>completed</status>\n<summary>Agent \"Money test\" completed</summary>\n</task-notification>"}}"#,
+            ],
+        );
+        let ended_after = |line: &str| {
+            let own = log("own.jsonl", Some(id), &[line]);
+            let mut window = Window::new(claude::Window {
+                pid: 1,
+                session_id: "main".into(),
+                former: Vec::new(),
+                cwd: dir.path().to_path_buf(),
+                name: None,
+                status: None,
+                started: None,
+                proc_start: None,
+                updated: None,
+            });
+            window.resumes(&main);
+            window.resumes(&own);
+            window.read(&main, None);
+            window.read(&own, Some(id.into()));
+            window.tasks[id].ended.is_some()
+        };
+        // Its last words can be written down a moment after its end.
+        assert!(ended_after(
+            r#"{"type":"assistant","timestamp":"2026-12-22T12:00:04.000Z"}"#
+        ));
+        assert!(!ended_after(
+            r#"{"type":"assistant","timestamp":"2026-12-22T12:05:00.000Z"}"#
+        ));
     }
 }

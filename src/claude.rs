@@ -16,8 +16,9 @@
 use crate::util;
 use aho_corasick::AhoCorasick;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -197,6 +198,22 @@ pub struct Task {
 }
 
 impl Task {
+    /// Whether an end at `at` is news. A subagent can be resumed and end
+    /// again; one end is often told twice within a moment.
+    fn ends_anew(&self, at: i64) -> bool {
+        self.ended
+            .is_none_or(|before| self.kind == TaskKind::Agent && at > before + SAME_END)
+    }
+
+    /// A stopped or finished subagent that got a new message runs again.
+    pub(crate) fn resume(&mut self, at: i64) {
+        if self.kind == TaskKind::Agent && self.ended.is_some_and(|ended| ended <= at) {
+            self.ended = None;
+            self.end_status = None;
+            self.exit_code = None;
+        }
+    }
+
     /// A parent transcript may only have a notification, while the subagent
     /// has the command and start time. Preserve the earliest start and the
     /// first known outcome regardless of which transcript was polled first.
@@ -252,6 +269,12 @@ pub struct Transcript {
     pub commands: Vec<Command>,
     pub tasks: HashMap<String, Task>,
     agent_calls: HashMap<String, AgentCall>,
+    /// When a subagent was last resumed. It may be another transcript that
+    /// knows the subagent itself.
+    pub resumed: HashMap<String, i64>,
+    /// The notices already read. Claude Code writes each one down several
+    /// times, and a late copy must not end a resumed subagent again.
+    notices: HashSet<u64>,
     pub modified: Option<i64>,
     pub size: u64,
     /// The subagent this transcript belongs to, for a subagent's own.
@@ -262,6 +285,8 @@ pub struct Transcript {
 
 /// Commands older than this are no longer matched to running programs.
 const COMMANDS_KEPT: usize = 3000;
+/// Two reports of an end this close together are about the same end.
+const SAME_END: i64 = 5;
 
 impl Transcript {
     pub fn new(path: PathBuf, by_agent: Option<String>) -> Transcript {
@@ -272,6 +297,8 @@ impl Transcript {
             commands: Vec::new(),
             tasks: HashMap::new(),
             agent_calls: HashMap::new(),
+            resumed: HashMap::new(),
+            notices: HashSet::new(),
             modified: None,
             size: 0,
             by_agent,
@@ -367,7 +394,8 @@ impl Transcript {
         // The agent stopped a task itself (TaskStop, KillShell): no
         // notification follows.
         let stopped = has(Needle::Stopped) || has(Needle::Killed);
-        if !(tool_use && (shell || agent)) && !started && !status && !stopped {
+        let resumed = has(Needle::Resumed);
+        if !(tool_use && (shell || agent)) && !started && !status && !stopped && !resumed {
             return;
         }
         let Ok(v) = serde_json::from_slice::<Value>(raw) else {
@@ -379,10 +407,16 @@ impl Transcript {
                 .as_str()
                 .or_else(|| result["shell_id"].as_str());
             if let Some(task) = id.and_then(|id| self.tasks.get_mut(id))
-                && task.ended.is_none()
+                && task.ends_anew(at)
             {
                 task.ended = Some(at);
                 task.end_status = Some("stopped by the agent".into());
+            }
+        }
+        if resumed && let Some(id) = v["toolUseResult"]["resumedAgentId"].as_str() {
+            self.resumed.insert(id.to_string(), at);
+            if let Some(task) = self.tasks.get_mut(id) {
+                task.resume(at);
             }
         }
         if tool_use && (shell || agent) {
@@ -587,6 +621,11 @@ impl Transcript {
                 .unwrap_or(body.len());
             let one = &body[..end];
             rest = &body[end..];
+            let mut hash = DefaultHasher::new();
+            one.hash(&mut hash);
+            if !self.notices.insert(hash.finish()) {
+                continue;
+            }
             let Some(id) = tag(one, "task-id") else {
                 continue;
             };
@@ -645,7 +684,7 @@ impl Transcript {
             if status.is_empty() && !says_ended {
                 continue;
             }
-            if task.ended.is_none() {
+            if task.ends_anew(at) {
                 task.ended = Some(at);
                 // With no status, the summary's own word says how.
                 let from_summary = ["completed", "failed", "killed", "stopped"]
@@ -716,6 +755,7 @@ enum Needle {
     Stopped,
     Killed,
     ToolResult,
+    Resumed,
 }
 
 /// Inside a text the quotes would be escaped, so this is never a quotation.
@@ -735,6 +775,7 @@ static NEEDLES: LazyLock<AhoCorasick> = LazyLock::new(|| {
         "Successfully stopped task",
         "Successfully killed shell",
         "\"tool_use_id\":\"",
+        "\"resumedAgentId\"",
     ])
     .expect("valid")
 });
@@ -930,6 +971,54 @@ mod tests {
         let task = &t.tasks["bwq"];
         assert!(task.ended.is_some());
         assert_eq!(task.end_status.as_deref(), Some("stopped by the agent"));
+    }
+
+    const AGENT_STARTED: &str = r#"{"type":"user","timestamp":"2026-12-22T11:55:53.000Z","message":{"content":[{"tool_use_id":"toolu_1","type":"tool_result","content":[{"type":"text","text":"Async agent launched successfully."}]}]},"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"ae76c9a43aa307ba3","description":"Readers"}}"#;
+    const AGENT_ASKED: &str = r#"{"type":"assistant","timestamp":"2026-12-22T11:55:52.000Z","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"description":"Readers","prompt":"x","run_in_background":true}}]}}"#;
+    const AGENT_RESUMED: &str = r#"{"type":"user","timestamp":"2026-12-22T12:31:30.989Z","message":{"content":[{"tool_use_id":"toolu_3","type":"tool_result","content":"ok"}]},"toolUseResult":{"success":true,"message":"Resuming agent ae76c9a","resumedAgentId":"ae76c9a43aa307ba3"}}"#;
+
+    fn agent_notice(time: &str, status: &str, result: &str) -> String {
+        format!(
+            r#"{{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-22T{time}.000Z","content":"<task-notification>\n<task-id>ae76c9a43aa307ba3</task-id>\n<status>{status}</status>\n<summary>Agent \"Readers\" {status}</summary>\n<result>{result}</result>\n</task-notification>"}}"#
+        )
+    }
+
+    /// Seen on 2026-12-22: nine subagents were paused at 13:30 and resumed a
+    /// minute later. Their shells were called LEFT from then on.
+    #[test]
+    fn a_resumed_subagent_runs_until_its_next_end() {
+        let killed = agent_notice("12:30:13", "killed", "half");
+        // The copy the agent gets to read can come after the resume.
+        let late_copy = killed.replace("12:30:13", "12:31:50");
+        let mut lines = vec![AGENT_ASKED, AGENT_STARTED, &killed];
+        assert!(
+            transcript(&lines).tasks["ae76c9a43aa307ba3"]
+                .ended
+                .is_some()
+        );
+        lines.extend([AGENT_RESUMED, late_copy.as_str()]);
+        let t = transcript(&lines);
+        assert!(t.tasks["ae76c9a43aa307ba3"].ended.is_none());
+        assert!(t.resumed.contains_key("ae76c9a43aa307ba3"));
+        let done = agent_notice("12:50:00", "completed", "all of it");
+        lines.push(&done);
+        let t = transcript(&lines);
+        let task = &t.tasks["ae76c9a43aa307ba3"];
+        assert_eq!(task.end_status.as_deref(), Some("completed"));
+        assert_eq!(task.ended, util::parse_time("2026-12-22T12:50:00.000Z"));
+    }
+
+    /// A subagent can end more than once, also when nothing told of the
+    /// resume. The latest end counts.
+    #[test]
+    fn the_latest_end_of_a_subagent_counts() {
+        let first = agent_notice("12:10:00", "completed", "one");
+        let second = agent_notice("12:20:00", "completed", "two");
+        let t = transcript(&[AGENT_ASKED, AGENT_STARTED, &first, &second]);
+        assert_eq!(
+            t.tasks["ae76c9a43aa307ba3"].ended,
+            util::parse_time("2026-12-22T12:20:00.000Z")
+        );
     }
 
     #[test]

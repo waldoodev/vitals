@@ -299,6 +299,21 @@ impl<'a> Word<'a> {
             re(r#"['"](?:ok|done|success|succeeded|errors?|failed)['"]\s*:\s*\d"#)
         });
 
+        /// "ok 13, timeout / cap 0, other 0": two labels with one count, in a
+        /// row of counts.
+        static ROW: LazyLock<Regex> = LazyLock::new(|| re(r"[A-Za-z]\s+\d[\d,]*\s*[,;|]\s*$"));
+        static SHARED: LazyLock<Regex> =
+            LazyLock::new(|| re(r"^\s*/\s*[A-Za-z]+\s+(\d+)\s*(?:$|[,;|)\]])"));
+        if ROW.is_match(self.lead)
+            && let Some(digits) = SHARED.captures(self.tail).and_then(|c| c.get(1))
+        {
+            let range = self.at.start..self.at.end + digits.end();
+            return Some(match number(digits.as_str()) {
+                0 => Says::Nothing(range),
+                n => Says::Total(n, range),
+            });
+        }
+
         let noun = COUNTED.find(self.tail).map_or(0, |m| m.end());
         let rest = &self.tail[noun..];
         let trimmed = rest.trim_start();
@@ -363,6 +378,8 @@ impl<'a> Word<'a> {
                 !status
                     && !self.is_single()
                     && self.name != "retry"
+                    // "Printer Offline Errors 2026 Guide": a year.
+                    && !(digits[1].len() == 4 && (1990..2100).contains(&n))
                     && (self.number_first().is_none() || number_behind(self.tail))
             }
             _ => !status && (!self.is_single() || among),

@@ -13,7 +13,7 @@ mod signs;
 mod verdict;
 use discovery::squash;
 pub use verdict::stuck_after;
-use verdict::{loops_wait_for_work, verdict};
+use verdict::{loops_wait_for_work, subagents_wait_for_work, verdict};
 
 use crate::classify::{Kind, Trouble};
 use crate::claude::{self, TaskKind, Transcript};
@@ -740,6 +740,7 @@ impl Monitor {
             job.why = why;
         }
         loops_wait_for_work(&mut self.jobs);
+        subagents_wait_for_work(&mut self.jobs);
         for job in &mut self.jobs {
             let state = job.state;
             let worth = state.alarming();

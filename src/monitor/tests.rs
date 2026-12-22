@@ -1060,6 +1060,32 @@ fn a_job_its_task_takes_over_has_not_ended() {
     assert!(monitor.jobs[0].ended.is_none());
 }
 
+#[test]
+fn a_resumed_subagent_is_running_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut settings = Settings::standard();
+    settings.claude_dir = None;
+    settings.data_dir = dir.path().to_path_buf();
+    let mut m = Monitor::new(settings);
+    let now = 1_000_000;
+    let agent = |ended: Option<i64>, note: &str| {
+        let id = "a7581374f85f3709c".to_string();
+        let kind = TaskKind::Agent;
+        let mut f = found("task:a7", Origin::Task { id, kind }, vec![], now);
+        f.ended = ended;
+        f.end_note = ended.map(|_| note.to_string());
+        f
+    };
+    m.merge(vec![agent(Some(now), "killed")], now);
+    assert_eq!(m.jobs[0].ended, Some(now));
+    m.merge(vec![agent(None, "")], now + 70);
+    assert_eq!(m.jobs[0].ended, None);
+    assert_eq!(m.jobs[0].end_note, None);
+    m.merge(vec![agent(Some(now + 90), "completed")], now + 91);
+    assert_eq!(m.jobs[0].ended, Some(now + 90));
+    assert_eq!(m.jobs[0].end_note.as_deref(), Some("completed"));
+}
+
 /// The shell of `python job.py &` ends at once. That is not the end of the
 /// job, for `vitals wait` as little as for the hook.
 #[test]
@@ -1268,6 +1294,55 @@ fn a_wait_loop_is_stuck_only_with_nothing_alive_to_wait_for() {
     let mut jobs = vec![wait_loop(), work(State::Busy, "claude:2")];
     loops_wait_for_work(&mut jobs);
     assert_eq!(jobs[0].state, State::Stuck);
+}
+
+/// Seen on 2026-12-19: subagents wrote nothing for 11 and 16 minutes while a
+/// job they had started was running, and then went on.
+#[test]
+fn a_subagent_that_waits_for_its_own_job_is_not_stuck() {
+    let now = 100_000;
+    let agent = |id: &str, by: Option<&str>| {
+        let mut a = job(now);
+        a.key = format!("task:{id}");
+        a.origin = Origin::Task {
+            id: id.into(),
+            kind: TaskKind::Agent,
+        };
+        a.by_agent = by.map(str::to_string);
+        a.pids.clear();
+        a.last_life = Some(now - 1000);
+        a.state = verdict(&a, now, 600).0;
+        assert_eq!(a.state, State::Stuck);
+        a
+    };
+    let work = |state: State, by: &str| {
+        let mut w = job(now);
+        w.key = "task:work".into();
+        w.title = "Build the index".into();
+        w.by_agent = Some(by.into());
+        w.state = state;
+        w
+    };
+    // A subagent of the subagent can be the one that waits for the job.
+    let mut jobs = vec![
+        agent("a1", None),
+        agent("a2", Some("a1")),
+        work(State::Busy, "a2"),
+    ];
+    subagents_wait_for_work(&mut jobs);
+    assert_eq!(jobs[0].state, State::Quiet, "{}", jobs[0].why);
+    assert_eq!(jobs[1].state, State::Quiet, "{}", jobs[1].why);
+    assert!(jobs[1].why.contains("Build the index"), "{}", jobs[1].why);
+    // Its job hangs, is a server, or belongs to another subagent: no reason.
+    for (state, by) in [
+        (State::Stuck, "a1"),
+        (State::Serving, "a1"),
+        (State::Busy, "a9"),
+    ] {
+        let mut jobs = vec![agent("a1", None), work(state, by)];
+        subagents_wait_for_work(&mut jobs);
+        assert_eq!(jobs[0].state, State::Stuck);
+    }
 }
 
 #[test]
